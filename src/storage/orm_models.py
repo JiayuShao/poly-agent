@@ -219,7 +219,57 @@ class EpisodeRow(Base):
     lesson: Mapped[str] = mapped_column(Text, default="")
     category: Mapped[str] = mapped_column(String(100), default="", index=True)
     embedding: Mapped[str] = mapped_column(Text, default="")  # JSON-encoded float list
+    keywords: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of extracted keywords
+    tags: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of semantic tags
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    # Relationships for knowledge graph links
+    links_from: Mapped[list[MemoryLinkRow]] = relationship(
+        "MemoryLinkRow",
+        foreign_keys="MemoryLinkRow.source_episode_id",
+        back_populates="source_episode",
+        cascade="all, delete-orphan",
+    )
+    links_to: Mapped[list[MemoryLinkRow]] = relationship(
+        "MemoryLinkRow",
+        foreign_keys="MemoryLinkRow.target_episode_id",
+        back_populates="target_episode",
+        cascade="all, delete-orphan",
+    )
+
+
+class MemoryLinkRow(Base):
+    """Bidirectional links between episodes for knowledge graph traversal.
+
+    Inspired by A-MEM (NeurIPS 2025) Zettelkasten approach -- each episode
+    is linked to related episodes for multi-hop reasoning.
+    """
+
+    __tablename__ = "memory_links"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_episode_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("episodes.id"), index=True
+    )
+    target_episode_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("episodes.id"), index=True
+    )
+    link_type: Mapped[str] = mapped_column(
+        String(50), default="similar"
+    )  # similar, causal, temporal, category
+    strength: Mapped[float] = mapped_column(Float, default=0.0)  # similarity/relevance score
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    source_episode: Mapped[EpisodeRow] = relationship(
+        "EpisodeRow", foreign_keys=[source_episode_id], back_populates="links_from"
+    )
+    target_episode: Mapped[EpisodeRow] = relationship(
+        "EpisodeRow", foreign_keys=[target_episode_id], back_populates="links_to"
+    )
+
+    __table_args__ = (
+        Index("ix_memory_links_src_tgt", "source_episode_id", "target_episode_id", unique=True),
+    )
 
 
 class CostTrackingRow(Base):

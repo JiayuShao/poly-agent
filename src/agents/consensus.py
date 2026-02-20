@@ -1,14 +1,21 @@
-"""3-way forecaster consensus → confidence levels.
+"""3-way forecaster consensus with meta-evaluation.
 
 Runs 3 independent Sonnet forecasters with different perspectives,
-combines their estimates, and derives confidence from agreement spread.
+evaluates reasoning quality via meta-evaluator, and derives
+confidence from agreement spread.
 
 Diversity enforcement (MAST):
-- base_rate: NO news context, NO market data → pure prior reasoning
-- market_signal: market data only, NO news → pure price/volume analysis
+- base_rate: NO news context, NO market data -> pure prior reasoning
+- market_signal: market data only, NO news -> pure price/volume analysis
 - news_driven: full context (news + market data)
 - Different temperatures per forecaster
 - Devil's Advocate check when spread < 5%
+- Agentic search: each forecaster can independently search for evidence
+
+Intelligence enhancements:
+- Meta-evaluator: scores reasoning quality (Free-MAD inspired)
+- Advanced calibration: temperature scaling + extremity correction
+- Foreknowledge detection: flags potentially contaminated predictions
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ from src.storage.repositories import MarketRepo, PredictionRepo
 
 logger = structlog.get_logger()
 
-# Devil's Advocate threshold — when all forecasters agree within this spread,
+# Devil's Advocate threshold -- when all forecasters agree within this spread,
 # run an adversarial challenge to prevent hallucination cascade
 DEVILS_ADVOCATE_SPREAD = 0.05
 
@@ -80,17 +87,38 @@ async def _run_devils_advocate(
         return None
 
 
-async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
+async def _check_foreknowledge(market) -> dict | None:
+    """Check if market resolution date falls before model training cutoff.
+
+    Returns a dict with warning info if foreknowledge is detected, else None.
+    """
+    try:
+        from src.agents.temporal import check_foreknowledge_bias
+
+        return check_foreknowledge_bias(market)
+    except Exception:
+        return None
+
+
+async def run_consensus_prediction(
+    market_id: str,
+    agentic_search: bool = True,
+) -> PredictionRow | None:
     """Run a full consensus prediction for a market.
 
     1. Fetch market data
-    2. Optionally fetch news context from RAG
-    3. Gather enhancement contexts (calibration, temporal, episodic, reflections)
-    4. Run 3 independent forecasters in parallel (with diversity enforcement)
-    5. Run Devil's Advocate if spread < 5%
-    6. Compute consensus, confidence, edge
-    7. Apply calibration adjustment if available
-    8. Store prediction in DB
+    2. Check for foreknowledge bias
+    3. Optionally fetch news context from RAG (seed context)
+    4. Gather enhancement contexts (calibration, temporal, episodic, reflections)
+    5. Run 3 independent forecasters in parallel (with agentic search + diversity)
+    6. Run meta-evaluator to score reasoning quality
+    7. Run Devil's Advocate if spread < 5%
+    8. Apply advanced calibration adjustment
+    9. Store prediction in DB
+
+    Args:
+        market_id: The market condition_id to predict.
+        agentic_search: If True, forecasters can autonomously search for evidence.
 
     Returns the created PredictionRow, or None on failure.
     """
@@ -110,7 +138,21 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
         "liquidity": market.liquidity,
     }
 
-    # Try to get news context from RAG (optional — may not be initialized yet)
+    # === Foreknowledge detection ===
+    foreknowledge_warning = ""
+    foreknowledge_info = await _check_foreknowledge(market)
+    if foreknowledge_info and foreknowledge_info.get("is_contaminated"):
+        foreknowledge_warning = (
+            f"\n\n[FOREKNOWLEDGE WARNING] {foreknowledge_info['warning']}"
+        )
+        logger.warning(
+            "foreknowledge_detected",
+            market_id=market_id,
+            end_date=foreknowledge_info.get("end_date"),
+        )
+
+    # Try to get news context from RAG (seed context for non-agentic mode,
+    # or initial context for agentic mode)
     news_context = ""
     try:
         from src.rag.retriever import retrieve_context
@@ -119,9 +161,9 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
     except Exception:
         logger.debug("rag_not_available")
 
-    # === Enhancement contexts (optional — each feature degrades gracefully) ===
+    # === Enhancement contexts (optional -- each feature degrades gracefully) ===
 
-    # Calibration feedback (A1) — refresh cache, then get human-readable table
+    # Calibration feedback (A1) -- refresh cache, then get human-readable table
     calibration_context = ""
     try:
         from src.scoring.calibration import async_refresh_calibration_cache, get_calibration_adjustments
@@ -140,17 +182,51 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
     except Exception:
         pass
 
-    # Episodic memory (B1)
+    # Episodic memory with knowledge graph (B1 + A-MEM)
     episodic_context = ""
     try:
         from src.memory.episodic import episodic_memory
 
-        episodes = await episodic_memory.recall_similar(market.question, top_k=3)
+        episodes = await episodic_memory.recall_similar(
+            market.question, top_k=3, multi_hop=True
+        )
         if episodes:
-            episodic_context = "\n".join(
-                f"- [{ep['outcome']}] {ep['question']}: {ep['lesson']}"
-                for ep in episodes
+            direct = [ep for ep in episodes if ep.get("source", "").startswith("direct")]
+            linked = [ep for ep in episodes if ep.get("source", "").startswith("linked")]
+
+            parts = []
+            if direct:
+                parts.append("Similar past predictions:")
+                parts.extend(
+                    f"- [{ep['outcome']}] {ep['question']}: {ep['lesson']}"
+                    for ep in direct
+                )
+            if linked:
+                parts.append("Cross-linked insights (via knowledge graph):")
+                parts.extend(
+                    f"- [{ep['outcome']}] {ep['question']}: {ep['lesson']}"
+                    for ep in linked
+                )
+            episodic_context = "\n".join(parts)
+    except Exception:
+        pass
+
+    # Cross-market insights from knowledge graph
+    try:
+        from src.memory.knowledge_graph import infer_tags, knowledge_graph
+
+        category = getattr(market, "category", "")
+        market_tags = infer_tags(market.question, category=category)
+        cross_insights = await knowledge_graph.get_cross_market_insights(
+            category=category, tags=market_tags, limit=3
+        )
+        if cross_insights:
+            cross_parts = ["Cross-market patterns:"]
+            cross_parts.extend(
+                f"- [{ins['outcome']}] {ins['question']}: {ins['lesson']}"
+                for ins in cross_insights
             )
+            episodic_context += "\n" + "\n".join(cross_parts) if episodic_context else "\n".join(cross_parts)
     except Exception:
         pass
 
@@ -178,8 +254,9 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
     ]
 
     # Diversity: each forecaster gets DIFFERENT context
+    # In agentic mode, seed context is minimal; forecasters search independently
     forecast_kwargs = [
-        # base_rate: NO news, NO market data — pure reference class reasoning
+        # base_rate: NO news, NO market data -- pure reference class reasoning
         {
             "market_data": None,
             "news_context": "",
@@ -187,6 +264,7 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
             "temporal_context": temporal_context,
             "episodic_context": episodic_context,
             "reflection_context": reflection_context,
+            "agentic_search": agentic_search,
         },
         # news_driven: full news + market data
         {
@@ -196,8 +274,9 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
             "temporal_context": temporal_context,
             "episodic_context": episodic_context,
             "reflection_context": reflection_context,
+            "agentic_search": agentic_search,
         },
-        # market_signal: market data only, NO news — pure price/volume analysis
+        # market_signal: market data only, NO news -- pure price/volume analysis
         {
             "market_data": market_data,
             "news_context": "",
@@ -205,6 +284,7 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
             "temporal_context": temporal_context,
             "episodic_context": "",
             "reflection_context": "",
+            "agentic_search": agentic_search,
         },
     ]
 
@@ -228,33 +308,62 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
         logger.error("all_forecasters_failed", market_id=market_id)
         return None
 
-    # Compute consensus — use performance-weighted average if available (B4)
+    # === Meta-evaluation: score reasoning quality (Free-MAD inspired) ===
     probabilities = [r["probability"] for r in valid_results]
-    weights = None
+    meta_weights = None
+    meta_eval_note = ""
     try:
-        from src.storage.repositories import ForecasterScoreRepo
+        from src.agents.workers.meta_evaluator import evaluate_reasoning_quality
 
-        async with async_session() as session:
-            fs_repo = ForecasterScoreRepo(session)
-            category = getattr(market, "category", "")
-            weight_map = await fs_repo.get_optimal_weights(category)
-            weights = [
-                weight_map.get(r.get("perspective", ""), 1 / 3)
-                for r in valid_results
-            ]
-            # Normalize weights to sum to 1
-            w_total = sum(weights)
-            if w_total > 0:
-                weights = [w / w_total for w in weights]
-
-        logger.debug("forecaster_weights", weights=weights)
+        meta_result = await evaluate_reasoning_quality(
+            market.question, valid_results
+        )
+        if meta_result:
+            meta_weights = meta_result.get("weights")
+            meta_eval_note = meta_result.get("evaluation_summary", "")
+            total_meta_cost = meta_result.get("cost_usd", 0)
+            logger.debug(
+                "meta_evaluation_complete",
+                weights=meta_weights,
+                summary=meta_eval_note[:100],
+            )
     except Exception:
-        weights = None
+        logger.debug("meta_evaluation_unavailable")
+
+    # Compute consensus -- priority: meta-evaluator > performance weights > equal
+    weights = None
+
+    # First try meta-evaluator weights
+    if meta_weights and len(meta_weights) == len(probabilities):
+        weights = meta_weights
+        weight_source = "meta_evaluator"
+    else:
+        # Fall back to performance-weighted average (B4)
+        try:
+            from src.storage.repositories import ForecasterScoreRepo
+
+            async with async_session() as session:
+                fs_repo = ForecasterScoreRepo(session)
+                category = getattr(market, "category", "")
+                weight_map = await fs_repo.get_optimal_weights(category)
+                weights = [
+                    weight_map.get(r.get("perspective", ""), 1 / 3)
+                    for r in valid_results
+                ]
+                w_total = sum(weights)
+                if w_total > 0:
+                    weights = [w / w_total for w in weights]
+                weight_source = "performance"
+            logger.debug("forecaster_weights", weights=weights, source=weight_source)
+        except Exception:
+            weights = None
+            weight_source = "equal"
 
     if weights and len(weights) == len(probabilities):
         consensus_prob = sum(p * w for p, w in zip(probabilities, weights))
     else:
         consensus_prob = sum(probabilities) / len(probabilities)
+        weight_source = "equal"
 
     # Confidence from spread
     spread = max(probabilities) - min(probabilities)
@@ -270,6 +379,8 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
 
     # === Devil's Advocate check when spread < 5% ===
     total_cost = sum(r.get("cost_usd", 0) for r in valid_results)
+    if meta_weights:
+        total_cost += meta_result.get("cost_usd", 0)
     devils_advocate_note = ""
 
     if spread < DEVILS_ADVOCATE_SPREAD and len(valid_results) >= 3:
@@ -283,7 +394,7 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
         )
         if da_result and da_result.get("adjustment_direction") != "none":
             adjustment = da_result.get("suggested_adjustment", 0)
-            # Cap Devil's Advocate adjustment at ±5%
+            # Cap Devil's Advocate adjustment at +/-5%
             adjustment = max(-0.05, min(0.05, adjustment))
             if da_result["adjustment_direction"] == "lower":
                 adjustment = -abs(adjustment)
@@ -292,7 +403,7 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
             consensus_prob = max(0.01, min(0.99, consensus_prob + adjustment))
             devils_advocate_note = (
                 f"\n\n[Devil's Advocate] {da_result.get('challenge', '')[:200]}"
-                f" → adjustment: {adjustment:+.2f}"
+                f" -> adjustment: {adjustment:+.2f}"
             )
             total_cost += da_result.get("cost_usd", 0)
 
@@ -304,11 +415,12 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
     else:
         confidence = "LOW"
 
-    # === Calibration post-hoc adjustment (A1) ===
+    # === Advanced calibration post-hoc adjustment ===
     try:
         from src.scoring.calibration import apply_calibration_adjustment
 
-        adjusted = apply_calibration_adjustment(consensus_prob)
+        category = getattr(market, "category", "")
+        adjusted = apply_calibration_adjustment(consensus_prob, category=category)
         if adjusted is not None:
             logger.debug(
                 "calibration_adjusted",
@@ -318,6 +430,19 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
             consensus_prob = adjusted
     except Exception:
         pass
+
+    # === Foreknowledge discount ===
+    if foreknowledge_info and foreknowledge_info.get("is_contaminated"):
+        discount = foreknowledge_info.get("confidence_discount", 0)
+        if discount > 0:
+            # Pull toward 50% by the discount factor
+            consensus_prob = consensus_prob + discount * (0.5 - consensus_prob)
+            confidence = "LOW"  # Force low confidence for potentially contaminated
+            logger.info(
+                "foreknowledge_discount_applied",
+                discount=discount,
+                adjusted_prob=f"{consensus_prob:.3f}",
+            )
 
     # Edge = our estimate - market price
     edge = consensus_prob - market.yes_price
@@ -332,7 +457,9 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
     unique_factors = list(dict.fromkeys(all_factors))[:10]
     unique_sources = list(dict.fromkeys(all_sources))[:10]
 
-    reasoning += devils_advocate_note
+    reasoning += devils_advocate_note + foreknowledge_warning
+    if meta_eval_note:
+        reasoning += f"\n\n[Meta-Evaluation] {meta_eval_note}"
 
     # Store prediction
     async with async_session() as session:
@@ -347,7 +474,7 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
             key_factors=json.dumps(unique_factors),
             sources=json.dumps(unique_sources),
             forecaster_estimates=json.dumps(probabilities),
-            model_used="consensus_3x_sonnet",
+            model_used=f"consensus_3x_sonnet_{weight_source}",
             cost_usd=total_cost,
         )
         await session.commit()
@@ -363,6 +490,8 @@ async def run_consensus_prediction(market_id: str) -> PredictionRow | None:
         edge=f"{edge:+.2f}",
         spread=f"{spread:.3f}",
         cost=f"${total_cost:.4f}",
+        weight_source=weight_source,
+        agentic=agentic_search,
     )
 
     return prediction

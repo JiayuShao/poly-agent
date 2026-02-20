@@ -194,7 +194,7 @@ class PredictionRepo:
         return list(result.scalars().all())
 
     async def get_scored_predictions(
-        self, days: int | None = None
+        self, days: int | None = None, category: str | None = None
     ) -> list[tuple[float, int]]:
         """Return (predicted_prob, outcome) tuples for calibration analysis."""
         stmt = (
@@ -204,6 +204,9 @@ class PredictionRepo:
         if days:
             cutoff = datetime.utcnow() - timedelta(days=days)
             stmt = stmt.where(PredictionScoreRow.resolved_at >= cutoff)
+        if category:
+            stmt = stmt.join(MarketRow, PredictionRow.market_id == MarketRow.condition_id)
+            stmt = stmt.where(MarketRow.category == category)
         result = await self.session.execute(stmt)
         return [(row[0], row[1]) for row in result.all()]
 

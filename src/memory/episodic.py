@@ -1,9 +1,13 @@
 """Episodic memory — store and recall past prediction experiences.
 
-Implements the CoALA framework's episodic memory component:
+Implements the CoALA framework's episodic memory component with
+A-MEM (NeurIPS 2025) knowledge graph enhancements:
 - Store structured episodes (question, prediction, outcome, lesson, embedding)
+- Auto-extract keywords and semantic tags on store
+- Auto-link to similar existing episodes (Zettelkasten-style)
 - Semantic search via sentence-transformers cosine similarity
-- Inject top-K similar episodes as forecaster context
+- Multi-hop retrieval via knowledge graph links
+- Inject top-K similar + linked episodes as forecaster context
 
 Uses SQLite-backed storage with embeddings computed via sentence-transformers
 (avoids ChromaDB pydantic compatibility issues).
@@ -59,7 +63,7 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 class EpisodicMemory:
-    """Store and recall past prediction experiences using semantic search."""
+    """Store and recall past prediction experiences using semantic search + knowledge graph."""
 
     async def store_episode(
         self,
@@ -71,8 +75,18 @@ class EpisodicMemory:
         lesson: str,
         category: str = "",
     ) -> None:
-        """Store an episode with its embedding for future recall."""
+        """Store an episode with embedding, keywords, tags, and auto-link to similar episodes."""
         embedding = _compute_embedding(question)
+
+        # Extract keywords and tags for knowledge graph
+        try:
+            from src.memory.knowledge_graph import extract_keywords, infer_tags
+
+            keywords = extract_keywords(f"{question} {lesson}")
+            tags = infer_tags(question, category=category, lesson=lesson)
+        except Exception:
+            keywords = []
+            tags = []
 
         try:
             from src.storage.database import async_session
@@ -88,29 +102,63 @@ class EpisodicMemory:
                     lesson=lesson,
                     category=category,
                     embedding=json.dumps(embedding),
+                    keywords=json.dumps(keywords),
+                    tags=json.dumps(tags),
                 )
                 session.add(row)
                 await session.commit()
+                await session.refresh(row)
+                episode_id = row.id
 
             logger.debug(
                 "episode_stored",
                 prediction_id=prediction_id,
                 has_embedding=bool(embedding),
+                keywords=keywords[:5],
+                tags=tags[:5],
             )
+
+            # Auto-link to similar episodes via knowledge graph
+            if embedding:
+                try:
+                    from src.memory.knowledge_graph import knowledge_graph
+
+                    links = await knowledge_graph.auto_link_episode(
+                        episode_id=episode_id,
+                        embedding=embedding,
+                        category=category,
+                        tags=tags,
+                    )
+                    if links > 0:
+                        logger.debug(
+                            "episode_linked",
+                            episode_id=episode_id,
+                            links_created=links,
+                        )
+                except Exception:
+                    logger.debug("episode_auto_link_failed", episode_id=episode_id)
+
         except Exception:
             logger.warning("episode_store_failed", prediction_id=prediction_id)
 
     async def recall_similar(
-        self, question: str, top_k: int = 3
+        self,
+        question: str,
+        top_k: int = 3,
+        multi_hop: bool = True,
     ) -> list[dict]:
-        """Recall the most similar past episodes via semantic search.
+        """Recall similar past episodes via semantic search + knowledge graph links.
+
+        Pipeline:
+        1. Semantic search (embedding cosine similarity) for top-K direct matches
+        2. Multi-hop traversal via knowledge graph links for additional context
+        3. Merge and deduplicate results
 
         Returns list of dicts with question, outcome, lesson, similarity score.
         """
         query_embedding = _compute_embedding(question)
 
         if not query_embedding:
-            # Fallback to keyword matching if embeddings unavailable
             return await self._recall_keyword(question, top_k)
 
         try:
@@ -136,15 +184,16 @@ class EpisodicMemory:
                 sim = _cosine_similarity(query_embedding, ep_embedding)
                 scored.append((sim, ep))
 
-            # Sort by similarity, return top-K
             scored.sort(key=lambda x: x[0], reverse=True)
 
-            results = []
+            # Direct semantic matches
+            direct_results = []
+            direct_ids = []
             for sim, ep in scored[:top_k]:
-                if sim < 0.3:  # Minimum similarity threshold
+                if sim < 0.3:
                     continue
                 outcome_str = "YES" if ep.outcome == 1 else "NO"
-                results.append({
+                direct_results.append({
                     "question": ep.question,
                     "predicted_prob": ep.predicted_prob,
                     "outcome": outcome_str,
@@ -152,9 +201,37 @@ class EpisodicMemory:
                     "lesson": ep.lesson,
                     "similarity": round(sim, 3),
                     "category": ep.category,
+                    "source": "direct",
                 })
+                direct_ids.append(ep.id)
 
-            return results
+            # Multi-hop: follow knowledge graph links from direct matches
+            linked_results = []
+            if multi_hop and direct_ids:
+                try:
+                    from src.memory.knowledge_graph import knowledge_graph
+
+                    linked = await knowledge_graph.get_linked_episodes(
+                        episode_ids=direct_ids,
+                        max_hops=2,
+                        max_results=top_k,
+                    )
+                    # Deduplicate: only include linked episodes not already in direct results
+                    direct_questions = {r["question"] for r in direct_results}
+                    for item in linked:
+                        if item["question"] not in direct_questions:
+                            item["source"] = f"linked_hop{item.get('hop', 1)}"
+                            item["similarity"] = item.pop("link_strength", 0)
+                            item.pop("hop", None)
+                            item.pop("link_type", None)
+                            linked_results.append(item)
+                except Exception:
+                    logger.debug("multi_hop_recall_unavailable")
+
+            # Merge: direct matches first, then linked
+            all_results = direct_results + linked_results
+            return all_results[:top_k * 2]  # Allow more results when links add value
+
         except Exception:
             logger.warning("episode_recall_failed")
             return []
@@ -196,6 +273,7 @@ class EpisodicMemory:
                     "lesson": ep.lesson,
                     "similarity": 0.0,
                     "category": ep.category,
+                    "source": "keyword",
                 })
             return results
         except Exception:
