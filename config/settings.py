@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     alert_check_interval: int = 30
     news_ingest_interval: int = 1800  # 30 min
     prediction_interval: int = 21600  # 6 hours
+    resolve_interval: int = 3600  # 1 hour
     health_check_interval: int = 300  # 5 min
 
     # Logging

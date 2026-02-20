@@ -16,13 +16,21 @@ _client: chromadb.ClientAPI | None = None
 
 
 def get_chroma_client() -> chromadb.ClientAPI:
-    """Get or create the ChromaDB persistent client."""
+    """Get or create the ChromaDB persistent client.
+
+    Lazy initialization: only connects when first used, not at import time.
+    Raises RuntimeError if ChromaDB is unavailable.
+    """
     global _client
     if _client is None:
-        persist_dir = settings.chroma_persist_dir
-        Path(persist_dir).mkdir(parents=True, exist_ok=True)
-        _client = chromadb.PersistentClient(path=persist_dir)
-        logger.info("chromadb_initialized", path=persist_dir)
+        try:
+            persist_dir = settings.chroma_persist_dir
+            Path(persist_dir).mkdir(parents=True, exist_ok=True)
+            _client = chromadb.PersistentClient(path=persist_dir)
+            logger.info("chromadb_initialized", path=persist_dir)
+        except Exception as e:
+            logger.error("chromadb_init_failed", error=str(e))
+            raise RuntimeError(f"ChromaDB unavailable: {e}") from e
     return _client
 
 

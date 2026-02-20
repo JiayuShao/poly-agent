@@ -135,11 +135,21 @@ class EpisodicMemory:
                             episode_id=episode_id,
                             links_created=links,
                         )
-                except Exception:
-                    logger.debug("episode_auto_link_failed", episode_id=episode_id)
+                except Exception as e:
+                    logger.warning(
+                        "episode_auto_link_failed",
+                        episode_id=episode_id,
+                        error=type(e).__name__,
+                        detail=str(e),
+                    )
 
-        except Exception:
-            logger.warning("episode_store_failed", prediction_id=prediction_id)
+        except Exception as e:
+            logger.warning(
+                "episode_store_failed",
+                prediction_id=prediction_id,
+                error=type(e).__name__,
+                detail=str(e),
+            )
 
     async def recall_similar(
         self,

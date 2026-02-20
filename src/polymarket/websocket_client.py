@@ -39,44 +39,55 @@ class WebSocketClient:
         self._reconnect_delay = 1.0
         self._max_reconnect_delay = 60.0
         self._last_prices: dict[str, float] = {}
+        self._reconnecting = False
 
     async def connect(self) -> None:
-        """Connect and start listening. Reconnects automatically on failure."""
+        """Connect and start listening. Reconnects automatically on failure.
+
+        Uses a flag to prevent concurrent reconnection attempts.
+        """
+        if self._reconnecting:
+            logger.debug("websocket_connect_already_in_progress")
+            return
+        self._reconnecting = True
         self._running = True
-        while self._running:
-            try:
-                async with websockets.connect(
-                    self.url,
-                    ping_interval=30,
-                    ping_timeout=10,
-                    close_timeout=5,
-                ) as ws:
-                    self._ws = ws
-                    self._reconnect_delay = 1.0
-                    logger.info("websocket_connected", url=self.url)
+        try:
+            while self._running:
+                try:
+                    async with websockets.connect(
+                        self.url,
+                        ping_interval=30,
+                        ping_timeout=10,
+                        close_timeout=5,
+                    ) as ws:
+                        self._ws = ws
+                        self._reconnect_delay = 1.0
+                        logger.info("websocket_connected", url=self.url)
 
-                    # Re-subscribe to assets
-                    for asset_id in self._subscribed_assets:
-                        await self._send_subscribe(asset_id)
+                        # Re-subscribe to assets
+                        for asset_id in self._subscribed_assets:
+                            await self._send_subscribe(asset_id)
 
-                    # Listen for messages
-                    async for raw_msg in ws:
-                        await self._handle_message(raw_msg)
+                        # Listen for messages
+                        async for raw_msg in ws:
+                            await self._handle_message(raw_msg)
 
-            except ConnectionClosed as e:
-                logger.warning("websocket_closed", code=e.code, reason=e.reason)
-            except Exception:
-                logger.exception("websocket_error")
+                except ConnectionClosed as e:
+                    logger.warning("websocket_closed", code=e.code, reason=e.reason)
+                except Exception:
+                    logger.exception("websocket_error")
 
-            if not self._running:
-                break
+                if not self._running:
+                    break
 
-            # Exponential backoff
-            logger.info("websocket_reconnecting", delay=self._reconnect_delay)
-            await asyncio.sleep(self._reconnect_delay)
-            self._reconnect_delay = min(
-                self._reconnect_delay * 2, self._max_reconnect_delay
-            )
+                # Exponential backoff
+                logger.info("websocket_reconnecting", delay=self._reconnect_delay)
+                await asyncio.sleep(self._reconnect_delay)
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, self._max_reconnect_delay
+                )
+        finally:
+            self._reconnecting = False
 
     async def disconnect(self) -> None:
         """Gracefully disconnect."""

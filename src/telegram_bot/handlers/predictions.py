@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import structlog
 from telegram import Update
 from telegram.constants import ChatAction, ParseMode
@@ -13,6 +15,12 @@ from src.telegram_bot.formatters import format_market_info, format_prediction
 from src.telegram_bot.keyboards import prediction_keyboard
 
 logger = structlog.get_logger()
+
+MAX_QUERY_LENGTH = 500
+
+# Per-user rate limiting: {chat_id: last_predict_timestamp}
+_predict_cooldowns: dict[int, float] = {}
+_PREDICT_COOLDOWN_SECONDS = 30  # Min seconds between /predict calls per user
 
 
 async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -26,7 +34,20 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
         return
 
-    query = " ".join(context.args)
+    query = " ".join(context.args)[:MAX_QUERY_LENGTH]
+
+    # Rate limit: prevent spamming expensive predictions
+    chat_id = update.effective_chat.id
+    now = time.time()
+    last_call = _predict_cooldowns.get(chat_id, 0)
+    if now - last_call < _PREDICT_COOLDOWN_SECONDS:
+        remaining = int(_PREDICT_COOLDOWN_SECONDS - (now - last_call))
+        await update.message.reply_text(
+            f"Please wait {remaining}s before requesting another prediction."
+        )
+        return
+    _predict_cooldowns[chat_id] = now
+
     await update.message.reply_chat_action(ChatAction.TYPING)
 
     # Find matching market
@@ -82,7 +103,7 @@ async def market_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
         return
 
-    query = " ".join(context.args)
+    query = " ".join(context.args)[:MAX_QUERY_LENGTH]
 
     async with async_session() as session:
         repo = MarketRepo(session)

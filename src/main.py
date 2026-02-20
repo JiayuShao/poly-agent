@@ -98,6 +98,7 @@ async def async_main() -> None:
     logger.info("initial_sync_complete", markets=count)
 
     # Start WebSocket live monitor if enabled
+    monitor = None
     if settings.ws_enabled:
         try:
             from src.polymarket.live_monitor import start_live_monitor
@@ -108,7 +109,16 @@ async def async_main() -> None:
             logger.warning("live_monitor_start_failed")
 
     # Start bot
-    await run_bot()
+    try:
+        await run_bot()
+    finally:
+        # Ensure WebSocket monitor is stopped on shutdown
+        if monitor is not None:
+            try:
+                await monitor.stop()
+                logger.info("live_monitor_stopped")
+            except Exception:
+                logger.warning("live_monitor_stop_failed")
 
 
 def main() -> None:

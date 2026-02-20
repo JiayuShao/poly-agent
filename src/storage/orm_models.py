@@ -134,7 +134,9 @@ class AlertRow(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     chat_id: Mapped[int] = mapped_column(Integer, ForeignKey("subscribers.chat_id"), index=True)
-    market_id: Mapped[str] = mapped_column(String(255), index=True)
+    market_id: Mapped[str] = mapped_column(
+        String(255), ForeignKey("markets.condition_id", ondelete="CASCADE"), index=True
+    )
     threshold_pct: Mapped[float] = mapped_column(Float, default=10.0)
     direction: Mapped[str] = mapped_column(String(10), default="both")  # up/down/both
     active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -151,7 +153,9 @@ class WatchedMarketRow(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     chat_id: Mapped[int] = mapped_column(Integer, ForeignKey("subscribers.chat_id"), index=True)
-    market_id: Mapped[str] = mapped_column(String(255), index=True)
+    market_id: Mapped[str] = mapped_column(
+        String(255), ForeignKey("markets.condition_id", ondelete="CASCADE"), index=True
+    )
     added_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     subscriber: Mapped[SubscriberRow] = relationship(back_populates="watched_markets")
@@ -224,17 +228,21 @@ class EpisodeRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     # Relationships for knowledge graph links
+    # Use "all, delete" (not "delete-orphan") to avoid cascade explosion
+    # when bidirectional links exist between episodes
     links_from: Mapped[list[MemoryLinkRow]] = relationship(
         "MemoryLinkRow",
         foreign_keys="MemoryLinkRow.source_episode_id",
         back_populates="source_episode",
-        cascade="all, delete-orphan",
+        cascade="all, delete",
+        passive_deletes=True,
     )
     links_to: Mapped[list[MemoryLinkRow]] = relationship(
         "MemoryLinkRow",
         foreign_keys="MemoryLinkRow.target_episode_id",
         back_populates="target_episode",
-        cascade="all, delete-orphan",
+        cascade="all, delete",
+        passive_deletes=True,
     )
 
 

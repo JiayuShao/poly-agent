@@ -13,6 +13,7 @@ Includes:
 
 from __future__ import annotations
 
+import asyncio
 import math
 from io import BytesIO
 
@@ -28,6 +29,7 @@ _calibration_cache: dict = {
     "category_temperatures": {},
     "scored_predictions": [],
 }
+_cache_lock = asyncio.Lock()
 
 # --- Extremity correction parameters ---
 # LLMs are systematically overconfident at extremes (20-60% ECE per research)
@@ -271,44 +273,55 @@ def _refresh_calibration_cache() -> list[dict]:
 
 
 async def async_refresh_calibration_cache() -> list[dict]:
-    """Async version of cache refresh for use from async contexts."""
+    """Async version of cache refresh for use from async contexts.
+
+    Uses a lock to prevent concurrent tasks from partially updating the cache.
+    """
     import time
 
     if _calibration_cache["buckets"] and time.time() - _calibration_cache["timestamp"] < 600:
         return _calibration_cache["buckets"]
 
-    try:
-        from src.storage.database import async_session
-        from src.storage.repositories import PredictionRepo
+    async with _cache_lock:
+        # Re-check after acquiring lock (another task may have refreshed)
+        if _calibration_cache["buckets"] and time.time() - _calibration_cache["timestamp"] < 600:
+            return _calibration_cache["buckets"]
 
-        async with async_session() as session:
-            repo = PredictionRepo(session)
-            pairs = await repo.get_scored_predictions()
-
-        if len(pairs) < 5:
-            return []
-
-        buckets = compute_calibration_buckets(pairs, num_buckets=5)
-        _calibration_cache["buckets"] = buckets
-        _calibration_cache["scored_predictions"] = pairs
-        _calibration_cache["timestamp"] = time.time()
-
-        # Fit temperature scaling
-        temperature = _fit_temperature(pairs)
-        _calibration_cache["temperature"] = temperature
-
-        # Fit per-category temperatures
         try:
+            from src.storage.database import async_session
+            from src.storage.repositories import PredictionRepo
+
             async with async_session() as session:
                 repo = PredictionRepo(session)
-                cat_temps = await _fit_category_temperatures(repo)
-                _calibration_cache["category_temperatures"] = cat_temps
-        except Exception:
-            pass
+                pairs = await repo.get_scored_predictions()
 
-        return buckets
-    except Exception:
-        return _calibration_cache["buckets"]
+            if len(pairs) < 5:
+                return []
+
+            buckets = compute_calibration_buckets(pairs, num_buckets=5)
+
+            # Fit temperature scaling
+            temperature = _fit_temperature(pairs)
+
+            # Fit per-category temperatures
+            cat_temps = {}
+            try:
+                async with async_session() as session:
+                    repo = PredictionRepo(session)
+                    cat_temps = await _fit_category_temperatures(repo)
+            except Exception:
+                pass
+
+            # Atomic cache update: assign all fields together
+            _calibration_cache["buckets"] = buckets
+            _calibration_cache["scored_predictions"] = pairs
+            _calibration_cache["temperature"] = temperature
+            _calibration_cache["category_temperatures"] = cat_temps
+            _calibration_cache["timestamp"] = time.time()
+
+            return buckets
+        except Exception:
+            return _calibration_cache["buckets"]
 
 
 async def _fit_category_temperatures(repo) -> dict[str, float]:
@@ -450,11 +463,15 @@ def apply_calibration_adjustment(
     adjusted = _apply_extremity_correction(adjusted)
 
     # 3. Blend with raw probability (conservative)
-    # Use higher blend weight for temperature-scaled (more trustworthy)
+    # Blend ratio increases with data: more scored predictions = more trust in calibration.
+    # Cap at 0.8 until 200+ data points to avoid over-trusting early calibration.
+    max_blend = 0.8 if total < 200 else 1.0
     if temperature is not None:
-        blended = 0.6 * raw_prob + 0.4 * adjusted
+        blend = min(0.4, max_blend)  # temperature-scaled: up to 40% calibration weight
+        blended = (1.0 - blend) * raw_prob + blend * adjusted
     else:
-        blended = 0.7 * raw_prob + 0.3 * adjusted
+        blend = min(0.3, max_blend)  # Platt fallback: up to 30% calibration weight
+        blended = (1.0 - blend) * raw_prob + blend * adjusted
 
     return max(0.01, min(0.99, blended))
 

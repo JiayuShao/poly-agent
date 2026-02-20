@@ -71,7 +71,7 @@ def _register_jobs(app: Application) -> None:
     jq.run_repeating(
         job_generate_predictions, interval=settings.prediction_interval, first=300
     )
-    jq.run_repeating(job_resolve_predictions, interval=3600, first=600)
+    jq.run_repeating(job_resolve_predictions, interval=settings.resolve_interval, first=600)
     jq.run_repeating(job_health_check, interval=settings.health_check_interval, first=30)
 
     # Daily digest at 8:00 AM UTC

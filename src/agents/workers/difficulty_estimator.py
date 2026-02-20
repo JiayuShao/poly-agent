@@ -105,17 +105,24 @@ async def estimate_difficulty(
             multiplier=confidence_mult,
         )
 
+        def _clamp_score(val, default=5):
+            """Clamp a dimension score to the valid 1-10 range."""
+            try:
+                return max(1, min(10, int(val)))
+            except (TypeError, ValueError):
+                return default
+
         return {
             "overall_difficulty": overall,
             "confidence_multiplier": confidence_mult,
             "confidence_recommendation": parsed.get("confidence_recommendation", "normal"),
             "brief_reasoning": parsed.get("brief_reasoning", ""),
             "scores": {
-                "information_availability": parsed.get("information_availability", 5),
-                "predictability": parsed.get("predictability", 5),
-                "complexity": parsed.get("complexity", 5),
-                "time_sensitivity": parsed.get("time_sensitivity", 5),
-                "domain_expertise": parsed.get("domain_expertise", 5),
+                "information_availability": _clamp_score(parsed.get("information_availability", 5)),
+                "predictability": _clamp_score(parsed.get("predictability", 5)),
+                "complexity": _clamp_score(parsed.get("complexity", 5)),
+                "time_sensitivity": _clamp_score(parsed.get("time_sensitivity", 5)),
+                "domain_expertise": _clamp_score(parsed.get("domain_expertise", 5)),
             },
             "cost_usd": result["cost_usd"],
         }

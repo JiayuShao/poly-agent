@@ -11,6 +11,21 @@ from datetime import datetime
 
 from src.storage.orm_models import MarketRow, PredictionRow
 
+# Telegram maximum message length
+TELEGRAM_MAX_LENGTH = 4096
+
+
+def truncate_message(text: str, max_length: int = TELEGRAM_MAX_LENGTH) -> str:
+    """Truncate a message to fit within Telegram's limit, preserving valid HTML."""
+    if len(text) <= max_length:
+        return text
+    truncated = text[: max_length - 30]
+    # Try to cut at a newline to avoid breaking mid-tag
+    last_newline = truncated.rfind("\n")
+    if last_newline > max_length // 2:
+        truncated = truncated[:last_newline]
+    return truncated + "\n\n<i>... (truncated)</i>"
+
 
 def format_prediction(prediction: PredictionRow, market: MarketRow) -> str:
     """Format a prediction result as an HTML message."""
@@ -39,7 +54,7 @@ def format_prediction(prediction: PredictionRow, market: MarketRow) -> str:
     if market.end_date:
         end_date = f" | Closes: {market.end_date.strftime('%b %d')}"
 
-    return (
+    return truncate_message(
         f"<b>📊 PREDICTION</b>\n\n"
         f"<b>{html.escape(market.question)}</b>\n\n"
         f"Our Estimate:  <b>{prob_str} YES</b>\n"
@@ -87,7 +102,7 @@ def format_market_list(markets: list[MarketRow], title: str = "Markets") -> str:
         q = html.escape(m.question[:80] + ("..." if len(m.question) > 80 else ""))
         lines.append(f"{i}. {q}\n   💰 {yes_str} YES | Vol: {vol}")
 
-    return "\n".join(lines)
+    return truncate_message("\n".join(lines))
 
 
 def format_alert_notification(
@@ -155,7 +170,7 @@ def format_daily_digest(
             f"Avg Brier: {stats.get('avg_brier', 'N/A')}</i>"
         )
 
-    return "\n".join(lines)
+    return truncate_message("\n".join(lines))
 
 
 def format_accuracy_report(

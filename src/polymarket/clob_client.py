@@ -6,14 +6,19 @@ No authentication required for read operations.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
-import structlog
 import httpx
+import structlog
 
 from src.polymarket.models import OrderBook, OrderBookEntry, PriceHistory, PriceSnapshot
 
 logger = structlog.get_logger()
+
+# Retry configuration
+MAX_RETRIES = 3
+RETRY_BACKOFF_BASE = 1.0  # seconds
 
 
 class ClobClient:
@@ -37,10 +42,28 @@ class ClobClient:
             await self._client.aclose()
 
     async def _get(self, path: str, params: dict | None = None) -> dict | list:
+        """GET with retry and exponential backoff on transient failures."""
         client = await self._get_client()
-        resp = await client.get(path, params=params)
-        resp.raise_for_status()
-        return resp.json()
+        last_exc = None
+        for attempt in range(MAX_RETRIES):
+            try:
+                resp = await client.get(path, params=params)
+                resp.raise_for_status()
+                return resp.json()
+            except (httpx.ConnectError, httpx.ReadTimeout, httpx.WriteTimeout) as e:
+                last_exc = e
+                delay = RETRY_BACKOFF_BASE * (2 ** attempt)
+                logger.warning(
+                    "clob_request_retry",
+                    path=path,
+                    attempt=attempt + 1,
+                    delay=delay,
+                    error=str(e),
+                )
+                await asyncio.sleep(delay)
+            except httpx.HTTPStatusError:
+                raise  # Don't retry 4xx/5xx — let caller handle
+        raise last_exc  # type: ignore[misc]
 
     # --- Prices ---
 

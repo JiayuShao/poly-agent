@@ -246,8 +246,8 @@ def _bm25_search(
         bm25.index(dense_results)
         scored = bm25.search(query, n_results=n_results)
         return [dense_results[idx] for idx, _ in scored]
-    except Exception:
-        logger.debug("bm25_search_failed")
+    except Exception as e:
+        logger.warning("bm25_search_failed", error=str(e))
         return []
 
 

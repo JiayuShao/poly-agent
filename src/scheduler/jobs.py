@@ -1,9 +1,12 @@
 """All scheduled job functions using PTB JobQueue.
 
 Job callbacks receive context with access to context.bot for sending messages.
+Each job tracks consecutive failures and alerts admins after repeated failures.
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import structlog
 from telegram.ext import ContextTypes
@@ -12,27 +15,76 @@ from config.settings import settings
 
 logger = structlog.get_logger()
 
+# Track consecutive failures per job for alerting
+_job_failure_counts: dict[str, int] = {}
+_job_locks: dict[str, asyncio.Lock] = {}
+
+# Alert after this many consecutive failures
+_FAILURE_ALERT_THRESHOLD = 3
+
+
+def _get_job_lock(job_name: str) -> asyncio.Lock:
+    """Get or create an asyncio.Lock for a job to prevent overlap."""
+    if job_name not in _job_locks:
+        _job_locks[job_name] = asyncio.Lock()
+    return _job_locks[job_name]
+
+
+async def _track_job_failure(job_name: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Track consecutive job failures and alert admins after threshold."""
+    _job_failure_counts[job_name] = _job_failure_counts.get(job_name, 0) + 1
+    count = _job_failure_counts[job_name]
+
+    if count >= _FAILURE_ALERT_THRESHOLD and count % _FAILURE_ALERT_THRESHOLD == 0:
+        logger.error(
+            "job_repeated_failures",
+            job=job_name,
+            consecutive_failures=count,
+        )
+        # Try to alert via Telegram channel
+        try:
+            await context.bot.send_message(
+                chat_id=settings.telegram_channel_id,
+                text=f"⚠️ <b>Job Alert:</b> <code>{job_name}</code> has failed "
+                     f"{count} consecutive times. Check logs.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+def _track_job_success(job_name: str) -> None:
+    """Reset failure counter on success."""
+    _job_failure_counts[job_name] = 0
+
 
 async def job_sync_markets(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Sync markets from Gamma API."""
-    try:
-        from src.polymarket.gamma_client import GammaClient
-        from src.storage.database import async_session
-        from src.storage.repositories import MarketRepo
+    lock = _get_job_lock("sync_markets")
+    if lock.locked():
+        logger.debug("job_sync_markets_skipped_already_running")
+        return
+    async with lock:
+        try:
+            from src.polymarket.gamma_client import GammaClient
+            from src.storage.database import async_session
+            from src.storage.repositories import MarketRepo
 
-        gamma = GammaClient(settings.gamma_api_url)
-        markets = await gamma.get_all_active_markets(batch_size=100)
-        await gamma.close()
+            gamma = GammaClient(settings.gamma_api_url)
+            markets = await gamma.get_all_active_markets(batch_size=100)
+            await gamma.close()
 
-        async with async_session() as session:
-            repo = MarketRepo(session)
-            for market in markets:
-                await repo.upsert(market)
-            await session.commit()
+            async with async_session() as session:
+                repo = MarketRepo(session)
+                for market in markets:
+                    await repo.upsert(market)
+                await session.commit()
 
-        logger.info("job_sync_markets", count=len(markets))
-    except Exception:
-        logger.exception("job_sync_markets_failed")
+            logger.info("job_sync_markets", count=len(markets))
+            _track_job_success("sync_markets")
+        except Exception:
+            logger.exception("job_sync_markets_failed")
+            await _track_job_failure("sync_markets", context)
 
 
 async def job_snapshot_prices(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -127,52 +179,66 @@ async def job_check_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def job_ingest_news(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Ingest news from RSS + NewsAPI."""
-    try:
-        from src.rag.ingestion import run_ingestion_pipeline
+    lock = _get_job_lock("ingest_news")
+    if lock.locked():
+        logger.debug("job_ingest_news_skipped_already_running")
+        return
+    async with lock:
+        try:
+            from src.rag.ingestion import run_ingestion_pipeline
 
-        chunks = await run_ingestion_pipeline()
-        logger.info("job_ingest_news", chunks=chunks)
-    except Exception:
-        logger.exception("job_ingest_news_failed")
+            chunks = await run_ingestion_pipeline()
+            logger.info("job_ingest_news", chunks=chunks)
+            _track_job_success("ingest_news")
+        except Exception:
+            logger.exception("job_ingest_news_failed")
+            await _track_job_failure("ingest_news", context)
 
 
 async def job_generate_predictions(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Generate predictions for top markets."""
-    try:
-        from src.agents.consensus import run_consensus_prediction
-        from src.agents.llm_client import llm
-        from src.storage.database import async_session
-        from src.storage.repositories import MarketRepo
+    lock = _get_job_lock("generate_predictions")
+    if lock.locked():
+        logger.debug("job_generate_predictions_skipped_already_running")
+        return
+    async with lock:
+        try:
+            from src.agents.consensus import run_consensus_prediction
+            from src.agents.llm_client import llm
+            from src.storage.database import async_session
+            from src.storage.repositories import MarketRepo
 
-        # Check budget first
-        within_budget, _ = await llm.check_budget()
-        if not within_budget:
-            logger.warning("prediction_skipped_budget")
-            return
-
-        async with async_session() as session:
-            repo = MarketRepo(session)
-            markets = await repo.get_trending(limit=10)
-
-        for market in markets:
-            try:
-                prediction = await run_consensus_prediction(market.condition_id)
-                if prediction:
-                    logger.info(
-                        "prediction_generated",
-                        market_id=market.condition_id,
-                        prob=prediction.predicted_prob,
-                    )
-            except Exception:
-                logger.warning("prediction_failed", market_id=market.condition_id)
-
-            # Re-check budget between predictions
+            # Check budget first
             within_budget, _ = await llm.check_budget()
             if not within_budget:
-                break
+                logger.warning("prediction_skipped_budget")
+                return
 
-    except Exception:
-        logger.exception("job_generate_predictions_failed")
+            async with async_session() as session:
+                repo = MarketRepo(session)
+                markets = await repo.get_trending(limit=10)
+
+            for market in markets:
+                try:
+                    prediction = await run_consensus_prediction(market.condition_id)
+                    if prediction:
+                        logger.info(
+                            "prediction_generated",
+                            market_id=market.condition_id,
+                            prob=prediction.predicted_prob,
+                        )
+                except Exception:
+                    logger.warning("prediction_failed", market_id=market.condition_id)
+
+                # Re-check budget between predictions
+                within_budget, _ = await llm.check_budget()
+                if not within_budget:
+                    break
+
+            _track_job_success("generate_predictions")
+        except Exception:
+            logger.exception("job_generate_predictions_failed")
+            await _track_job_failure("generate_predictions", context)
 
 
 async def job_daily_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -257,14 +323,21 @@ async def job_weekly_report(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def job_resolve_predictions(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Check for resolved markets and score predictions."""
-    try:
-        from src.scoring.tracker import resolve_and_score
+    lock = _get_job_lock("resolve_predictions")
+    if lock.locked():
+        logger.debug("job_resolve_predictions_skipped_already_running")
+        return
+    async with lock:
+        try:
+            from src.scoring.tracker import resolve_and_score
 
-        scored = await resolve_and_score()
-        if scored:
-            logger.info("predictions_resolved", count=scored)
-    except Exception:
-        logger.exception("job_resolve_predictions_failed")
+            scored = await resolve_and_score()
+            if scored:
+                logger.info("predictions_resolved", count=scored)
+            _track_job_success("resolve_predictions")
+        except Exception:
+            logger.exception("job_resolve_predictions_failed")
+            await _track_job_failure("resolve_predictions", context)
 
 
 async def job_health_check(context: ContextTypes.DEFAULT_TYPE) -> None:

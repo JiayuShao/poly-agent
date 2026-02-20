@@ -96,7 +96,8 @@ async def _check_foreknowledge(market) -> dict | None:
         from src.agents.temporal import check_foreknowledge_bias
 
         return check_foreknowledge_bias(market)
-    except Exception:
+    except (ImportError, ValueError) as e:
+        logger.warning("foreknowledge_check_failed", error=str(e))
         return None
 
 
@@ -158,8 +159,8 @@ async def run_consensus_prediction(
         from src.rag.retriever import retrieve_context
 
         news_context = await retrieve_context(market.question)
-    except Exception:
-        logger.debug("rag_not_available")
+    except (ImportError, RuntimeError) as e:
+        logger.warning("rag_not_available", error=str(e))
 
     # === Enhancement contexts (optional -- each feature degrades gracefully) ===
 
@@ -170,8 +171,8 @@ async def run_consensus_prediction(
 
         await async_refresh_calibration_cache()
         calibration_context = get_calibration_adjustments()
-    except Exception:
-        pass
+    except (ImportError, RuntimeError) as e:
+        logger.warning("calibration_context_unavailable", error=str(e))
 
     # Temporal reasoning (B2)
     temporal_context = ""
@@ -179,8 +180,8 @@ async def run_consensus_prediction(
         from src.agents.temporal import compute_temporal_context
 
         temporal_context = compute_temporal_context(market)
-    except Exception:
-        pass
+    except (ImportError, ValueError) as e:
+        logger.warning("temporal_context_unavailable", error=str(e))
 
     # Episodic memory with knowledge graph (B1 + A-MEM)
     episodic_context = ""
@@ -208,8 +209,8 @@ async def run_consensus_prediction(
                     for ep in linked
                 )
             episodic_context = "\n".join(parts)
-    except Exception:
-        pass
+    except (ImportError, KeyError) as e:
+        logger.warning("episodic_context_unavailable", error=str(e))
 
     # Cross-market insights from knowledge graph
     try:
@@ -227,8 +228,8 @@ async def run_consensus_prediction(
                 for ins in cross_insights
             )
             episodic_context += "\n" + "\n".join(cross_parts) if episodic_context else "\n".join(cross_parts)
-    except Exception:
-        pass
+    except (ImportError, KeyError) as e:
+        logger.warning("cross_market_insights_unavailable", error=str(e))
 
     # Reflection context (A2)
     reflection_context = ""
@@ -242,8 +243,8 @@ async def run_consensus_prediction(
                 reflection_context = "\n".join(
                     f"- {r.lesson}" for r in reflections
                 )
-    except Exception:
-        pass
+    except (ImportError, Exception) as e:
+        logger.warning("reflection_context_unavailable", error=str(e))
 
     # Market correlation context (Tier 3)
     correlation_context = ""
@@ -252,8 +253,8 @@ async def run_consensus_prediction(
 
         correlations = await get_cached_correlations(market_id, limit=3)
         correlation_context = format_correlation_context(correlations)
-    except Exception:
-        pass
+    except (ImportError, Exception) as e:
+        logger.warning("correlation_context_unavailable", error=str(e))
 
     # === Run 3 forecasters with DIVERSITY ENFORCEMENT ===
     # Different temperatures + different information diets
@@ -308,7 +309,8 @@ async def run_consensus_prediction(
                 category=getattr(market, "category", ""),
                 market_data=market_data,
             )
-        except Exception:
+        except (ImportError, Exception) as e:
+            logger.warning("difficulty_estimation_unavailable", error=str(e))
             return None
 
     results = await asyncio.gather(
@@ -338,6 +340,7 @@ async def run_consensus_prediction(
 
     # === Meta-evaluation: score reasoning quality (Free-MAD inspired) ===
     probabilities = [r["probability"] for r in valid_results]
+    meta_result = None
     meta_weights = None
     meta_eval_note = ""
     try:
@@ -349,14 +352,13 @@ async def run_consensus_prediction(
         if meta_result:
             meta_weights = meta_result.get("weights")
             meta_eval_note = meta_result.get("evaluation_summary", "")
-            total_meta_cost = meta_result.get("cost_usd", 0)
             logger.debug(
                 "meta_evaluation_complete",
                 weights=meta_weights,
                 summary=meta_eval_note[:100],
             )
     except Exception:
-        logger.debug("meta_evaluation_unavailable")
+        logger.warning("meta_evaluation_unavailable")
 
     # Compute consensus -- priority: meta-evaluator > performance weights > equal
     weights = None
@@ -383,7 +385,8 @@ async def run_consensus_prediction(
                     weights = [w / w_total for w in weights]
                 weight_source = "performance"
             logger.debug("forecaster_weights", weights=weights, source=weight_source)
-        except Exception:
+        except (ImportError, Exception) as e:
+            logger.warning("performance_weights_unavailable", error=str(e))
             weights = None
             weight_source = "equal"
 
@@ -456,8 +459,8 @@ async def run_consensus_prediction(
                 adjusted=f"{adjusted:.3f}",
             )
             consensus_prob = adjusted
-    except Exception:
-        pass
+    except (ImportError, ValueError) as e:
+        logger.warning("calibration_adjustment_failed", error=str(e))
 
     # === Difficulty-based adjustment ===
     difficulty_note = ""
@@ -483,8 +486,8 @@ async def run_consensus_prediction(
                     post=f"{consensus_prob:.3f}",
                 )
             total_cost += difficulty_result.get("cost_usd", 0)
-        except Exception:
-            pass
+        except (ImportError, ValueError, KeyError) as e:
+            logger.warning("difficulty_adjustment_failed", error=str(e))
 
     # === Foreknowledge discount ===
     if foreknowledge_info and foreknowledge_info.get("is_contaminated"):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -27,6 +28,8 @@ class LLMClient:
 
     def __init__(self):
         self.client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+        self._budget_lock = asyncio.Lock()
+        self._cost_lock = asyncio.Lock()
 
     async def chat(
         self,
@@ -75,12 +78,13 @@ class LLMClient:
         usage = response.usage
         cost = _calculate_cost(model, usage.input_tokens, usage.output_tokens)
 
-        # Track cost asynchronously
+        # Track cost with lock to prevent concurrent update loss
         try:
-            async with async_session() as session:
-                repo = CostTrackingRepo(session)
-                await repo.record(model, usage.input_tokens, usage.output_tokens, cost)
-                await session.commit()
+            async with self._cost_lock:
+                async with async_session() as session:
+                    repo = CostTrackingRepo(session)
+                    await repo.record(model, usage.input_tokens, usage.output_tokens, cost)
+                    await session.commit()
         except Exception:
             logger.warning("cost_tracking_failed", model=model)
 
@@ -210,13 +214,17 @@ class LLMClient:
     async def check_budget(self) -> tuple[bool, float]:
         """Check if daily budget is exceeded.
 
+        Uses a lock to prevent concurrent coroutines from both passing the
+        budget check before either records its cost.
+
         Returns (within_budget, daily_total).
         """
         try:
-            async with async_session() as session:
-                repo = CostTrackingRepo(session)
-                total = await repo.get_daily_total()
-            return total < settings.daily_cost_limit_usd, total
+            async with self._budget_lock:
+                async with async_session() as session:
+                    repo = CostTrackingRepo(session)
+                    total = await repo.get_daily_total()
+                return total < settings.daily_cost_limit_usd, total
         except Exception:
             return True, 0.0
 

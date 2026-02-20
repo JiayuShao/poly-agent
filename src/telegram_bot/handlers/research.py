@@ -12,6 +12,8 @@ from src.storage.repositories import MarketRepo
 
 logger = structlog.get_logger()
 
+MAX_QUERY_LENGTH = 500
+
 
 async def research_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /research <topic> — full Opus orchestrator pipeline."""
@@ -24,7 +26,7 @@ async def research_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         return
 
-    topic = " ".join(context.args)
+    topic = " ".join(context.args)[:MAX_QUERY_LENGTH]
     await update.message.reply_chat_action(ChatAction.TYPING)
 
     # Send initial "working on it" message
@@ -65,7 +67,7 @@ async def deepdive_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         return
 
-    query = " ".join(context.args)
+    query = " ".join(context.args)[:MAX_QUERY_LENGTH]
     await update.message.reply_chat_action(ChatAction.TYPING)
 
     # Find matching market

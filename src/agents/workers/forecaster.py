@@ -326,6 +326,13 @@ class Forecaster:
                 content = content.split("```")[1].split("```")[0]
 
             parsed = json.loads(content.strip())
+            # Validate and clamp probability to valid range
+            prob = parsed.get("probability", 0.5)
+            try:
+                prob = float(prob)
+            except (TypeError, ValueError):
+                prob = 0.5
+            parsed["probability"] = max(0.01, min(0.99, prob))
             parsed["perspective"] = self.perspective
             parsed["model"] = result["model"]
             parsed["cost_usd"] = result.get("total_cost_usd", result["cost_usd"])
