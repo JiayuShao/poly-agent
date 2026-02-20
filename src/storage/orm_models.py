@@ -272,6 +272,46 @@ class MemoryLinkRow(Base):
     )
 
 
+class MarketCorrelationRow(Base):
+    """Tracks price correlation between related markets.
+
+    Enables cross-market reasoning: if market A moves, what does
+    that imply for correlated market B?
+    """
+
+    __tablename__ = "market_correlations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    market_a_id: Mapped[str] = mapped_column(String(255), index=True)
+    market_b_id: Mapped[str] = mapped_column(String(255), index=True)
+    correlation: Mapped[float] = mapped_column(Float, default=0.0)  # Pearson correlation [-1, 1]
+    sample_size: Mapped[int] = mapped_column(Integer, default=0)
+    last_updated: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_corr_markets", "market_a_id", "market_b_id", unique=True),
+    )
+
+
+class BenchmarkRunRow(Base):
+    """Tracks benchmarking runs for performance measurement over time."""
+
+    __tablename__ = "benchmark_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_date: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    total_predictions: Mapped[int] = mapped_column(Integer, default=0)
+    scored_predictions: Mapped[int] = mapped_column(Integer, default=0)
+    avg_brier_score: Mapped[float] = mapped_column(Float, default=0)
+    median_brier_score: Mapped[float] = mapped_column(Float, default=0)
+    calibration_error: Mapped[float] = mapped_column(Float, default=0)  # ECE
+    avg_log_loss: Mapped[float] = mapped_column(Float, default=0)
+    market_baseline_brier: Mapped[float] = mapped_column(Float, default=0)  # market price as predictor
+    edge_over_market: Mapped[float] = mapped_column(Float, default=0)
+    category_breakdown: Mapped[str] = mapped_column(Text, default="{}")  # JSON
+    report: Mapped[str] = mapped_column(Text, default="")
+
+
 class CostTrackingRow(Base):
     __tablename__ = "cost_tracking"
 

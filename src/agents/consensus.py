@@ -245,6 +245,16 @@ async def run_consensus_prediction(
     except Exception:
         pass
 
+    # Market correlation context (Tier 3)
+    correlation_context = ""
+    try:
+        from src.scoring.correlation import format_correlation_context, get_cached_correlations
+
+        correlations = await get_cached_correlations(market_id, limit=3)
+        correlation_context = format_correlation_context(correlations)
+    except Exception:
+        pass
+
     # === Run 3 forecasters with DIVERSITY ENFORCEMENT ===
     # Different temperatures + different information diets
     forecasters = [
@@ -283,18 +293,36 @@ async def run_consensus_prediction(
             "calibration_context": calibration_context,
             "temporal_context": temporal_context,
             "episodic_context": "",
-            "reflection_context": "",
+            "reflection_context": correlation_context,  # correlations as market signal context
             "agentic_search": agentic_search,
         },
     ]
+
+    # Run difficulty estimation in parallel with forecasters
+    async def _estimate_difficulty():
+        try:
+            from src.agents.workers.difficulty_estimator import estimate_difficulty
+
+            return await estimate_difficulty(
+                market.question,
+                category=getattr(market, "category", ""),
+                market_data=market_data,
+            )
+        except Exception:
+            return None
 
     results = await asyncio.gather(
         *[
             f.forecast(market.question, **kwargs)
             for f, kwargs in zip(forecasters, forecast_kwargs)
         ],
+        _estimate_difficulty(),
         return_exceptions=True,
     )
+
+    # Separate difficulty result from forecaster results
+    difficulty_result = results[-1] if not isinstance(results[-1], Exception) else None
+    results = results[:-1]
 
     # Filter out failures
     valid_results = []
@@ -431,6 +459,33 @@ async def run_consensus_prediction(
     except Exception:
         pass
 
+    # === Difficulty-based adjustment ===
+    difficulty_note = ""
+    if difficulty_result and isinstance(difficulty_result, dict):
+        try:
+            from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+            difficulty = difficulty_result.get("overall_difficulty", "moderate")
+            if difficulty in ("hard", "very_hard"):
+                pre_adjust = consensus_prob
+                consensus_prob = apply_difficulty_adjustment(consensus_prob, difficulty_result)
+                difficulty_note = (
+                    f"\n\n[Difficulty: {difficulty}] {difficulty_result.get('brief_reasoning', '')}"
+                )
+                if difficulty_result.get("confidence_recommendation") == "very_cautious":
+                    confidence = "LOW"
+                elif difficulty_result.get("confidence_recommendation") == "cautious" and confidence == "HIGH":
+                    confidence = "MEDIUM"
+                logger.debug(
+                    "difficulty_adjustment",
+                    difficulty=difficulty,
+                    pre=f"{pre_adjust:.3f}",
+                    post=f"{consensus_prob:.3f}",
+                )
+            total_cost += difficulty_result.get("cost_usd", 0)
+        except Exception:
+            pass
+
     # === Foreknowledge discount ===
     if foreknowledge_info and foreknowledge_info.get("is_contaminated"):
         discount = foreknowledge_info.get("confidence_discount", 0)
@@ -457,7 +512,7 @@ async def run_consensus_prediction(
     unique_factors = list(dict.fromkeys(all_factors))[:10]
     unique_sources = list(dict.fromkeys(all_sources))[:10]
 
-    reasoning += devils_advocate_note + foreknowledge_warning
+    reasoning += devils_advocate_note + foreknowledge_warning + difficulty_note
     if meta_eval_note:
         reasoning += f"\n\n[Meta-Evaluation] {meta_eval_note}"
 

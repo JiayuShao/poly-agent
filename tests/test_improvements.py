@@ -1022,3 +1022,287 @@ class TestEpisodicMemoryIntegration:
         assert "multi_hop" in source
         # Should reference knowledge graph for cross-market insights
         assert "knowledge_graph" in source or "cross_market" in source
+
+
+# ── Multi-Market Correlation Tests ───────────────────────────────────────
+
+
+class TestPearsonCorrelation:
+    """Tests for Pearson correlation computation."""
+
+    def test_perfect_positive_correlation(self):
+        from src.scoring.correlation import pearson_correlation
+
+        xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+        ys = [2.0, 4.0, 6.0, 8.0, 10.0]
+        r = pearson_correlation(xs, ys)
+        assert r is not None
+        assert abs(r - 1.0) < 0.001
+
+    def test_perfect_negative_correlation(self):
+        from src.scoring.correlation import pearson_correlation
+
+        xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+        ys = [10.0, 8.0, 6.0, 4.0, 2.0]
+        r = pearson_correlation(xs, ys)
+        assert r is not None
+        assert abs(r - (-1.0)) < 0.001
+
+    def test_no_correlation(self):
+        from src.scoring.correlation import pearson_correlation
+
+        xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+        ys = [3.0, 1.0, 4.0, 2.0, 5.0]
+        r = pearson_correlation(xs, ys)
+        assert r is not None
+        assert abs(r) < 0.5  # Not perfectly correlated
+
+    def test_too_few_samples(self):
+        from src.scoring.correlation import pearson_correlation
+
+        r = pearson_correlation([1.0, 2.0], [3.0, 4.0])
+        assert r is None
+
+    def test_zero_variance(self):
+        from src.scoring.correlation import pearson_correlation
+
+        xs = [5.0, 5.0, 5.0, 5.0, 5.0]
+        ys = [1.0, 2.0, 3.0, 4.0, 5.0]
+        r = pearson_correlation(xs, ys)
+        assert r is None
+
+    def test_empty_lists(self):
+        from src.scoring.correlation import pearson_correlation
+
+        r = pearson_correlation([], [])
+        assert r is None
+
+
+class TestCorrelationContext:
+    """Tests for correlation context formatting."""
+
+    def test_format_empty(self):
+        from src.scoring.correlation import format_correlation_context
+
+        result = format_correlation_context([])
+        assert result == ""
+
+    def test_format_with_data(self):
+        from src.scoring.correlation import format_correlation_context
+
+        correlations = [
+            {
+                "market_id": "abc",
+                "question": "Will Bitcoin reach 100k?",
+                "correlation": 0.85,
+                "current_price": 0.65,
+                "category": "crypto",
+            },
+            {
+                "market_id": "def",
+                "question": "Will ETH reach 5k?",
+                "correlation": -0.45,
+                "current_price": 0.30,
+                "category": "crypto",
+            },
+        ]
+        result = format_correlation_context(correlations)
+        assert "CORRELATED MARKETS" in result
+        assert "positive" in result
+        assert "negative" in result
+        assert "strong" in result  # 0.85 is strong
+        assert "moderate" in result  # 0.45 is moderate
+
+    def test_correlation_orm_model_exists(self):
+        from src.storage.orm_models import MarketCorrelationRow
+
+        assert hasattr(MarketCorrelationRow, "market_a_id")
+        assert hasattr(MarketCorrelationRow, "market_b_id")
+        assert hasattr(MarketCorrelationRow, "correlation")
+        assert hasattr(MarketCorrelationRow, "sample_size")
+
+
+# ── Answer-Free Confidence Estimation Tests ──────────────────────────────
+
+
+class TestDifficultyEstimation:
+    """Tests for answer-free difficulty estimation."""
+
+    def test_confidence_multipliers(self):
+        from src.agents.workers.difficulty_estimator import CONFIDENCE_MULTIPLIERS
+
+        assert CONFIDENCE_MULTIPLIERS["easy"] == 1.0
+        assert CONFIDENCE_MULTIPLIERS["very_hard"] < CONFIDENCE_MULTIPLIERS["hard"]
+        assert CONFIDENCE_MULTIPLIERS["hard"] < CONFIDENCE_MULTIPLIERS["moderate"]
+
+    def test_apply_difficulty_easy(self):
+        from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+        result = apply_difficulty_adjustment(0.8, {"confidence_multiplier": 1.0})
+        assert result == 0.8  # No change for easy
+
+    def test_apply_difficulty_hard(self):
+        from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+        result = apply_difficulty_adjustment(0.8, {"confidence_multiplier": 0.75})
+        # 0.8 is 0.3 above 0.5, so adjusted = 0.5 + 0.3 * 0.75 = 0.725
+        assert abs(result - 0.725) < 0.001
+
+    def test_apply_difficulty_very_hard(self):
+        from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+        result = apply_difficulty_adjustment(0.9, {"confidence_multiplier": 0.6})
+        # 0.9 is 0.4 above 0.5, so adjusted = 0.5 + 0.4 * 0.6 = 0.74
+        assert abs(result - 0.74) < 0.001
+
+    def test_apply_difficulty_below_50(self):
+        from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+        result = apply_difficulty_adjustment(0.2, {"confidence_multiplier": 0.75})
+        # 0.2 is 0.3 below 0.5, so adjusted = 0.5 + (-0.3) * 0.75 = 0.275
+        assert abs(result - 0.275) < 0.001
+
+    def test_apply_difficulty_at_50(self):
+        from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+        result = apply_difficulty_adjustment(0.5, {"confidence_multiplier": 0.6})
+        assert abs(result - 0.5) < 0.001  # No change at 50%
+
+    def test_apply_difficulty_bounds(self):
+        from src.agents.workers.difficulty_estimator import apply_difficulty_adjustment
+
+        # Should not go below 0.01 or above 0.99
+        result_low = apply_difficulty_adjustment(0.001, {"confidence_multiplier": 0.5})
+        assert result_low >= 0.01
+        result_high = apply_difficulty_adjustment(0.999, {"confidence_multiplier": 0.5})
+        assert result_high <= 0.99
+
+    @pytest.mark.asyncio
+    async def test_estimate_difficulty_with_mock(self):
+        from src.agents.workers.difficulty_estimator import estimate_difficulty
+
+        mock_response = {
+            "content": json.dumps({
+                "information_availability": 8,
+                "predictability": 6,
+                "complexity": 4,
+                "time_sensitivity": 3,
+                "domain_expertise": 2,
+                "overall_difficulty": "moderate",
+                "confidence_recommendation": "normal",
+                "brief_reasoning": "Well-covered topic with clear signals",
+            }),
+            "cost_usd": 0.001,
+        }
+
+        mock_llm = MagicMock()
+        mock_llm.chat = AsyncMock(return_value=mock_response)
+
+        with patch("src.agents.llm_client.llm", mock_llm):
+            result = await estimate_difficulty("Will X happen?", category="politics")
+
+        assert result is not None
+        assert result["overall_difficulty"] == "moderate"
+        assert result["confidence_multiplier"] == 0.9
+
+    @pytest.mark.asyncio
+    async def test_estimate_difficulty_failure(self):
+        from src.agents.workers.difficulty_estimator import estimate_difficulty
+
+        mock_llm = MagicMock()
+        mock_llm.chat = AsyncMock(side_effect=Exception("API error"))
+
+        with patch("src.agents.llm_client.llm", mock_llm):
+            result = await estimate_difficulty("Will X happen?")
+
+        assert result is None
+
+
+class TestConsensusIntegrationTier3:
+    """Tests for Tier 3 features integrated into consensus."""
+
+    def test_consensus_has_difficulty_estimation(self):
+        """Verify consensus runs difficulty estimation."""
+        import inspect
+        from src.agents.consensus import run_consensus_prediction
+
+        source = inspect.getsource(run_consensus_prediction)
+        assert "difficulty" in source.lower()
+        assert "estimate_difficulty" in source
+
+    def test_consensus_has_correlation_context(self):
+        """Verify consensus includes correlation context."""
+        import inspect
+        from src.agents.consensus import run_consensus_prediction
+
+        source = inspect.getsource(run_consensus_prediction)
+        assert "correlation" in source.lower()
+        assert "get_cached_correlations" in source
+
+
+# ── Automated Benchmarking Tests ─────────────────────────────────────────
+
+
+class TestBenchmarkMetrics:
+    """Tests for benchmarking metric computations."""
+
+    def test_log_loss_correct_confident(self):
+        from src.scoring.benchmark import log_loss_single
+
+        # Confident and correct -> low loss
+        loss = log_loss_single(0.99, 1)
+        assert loss < 0.02
+
+    def test_log_loss_wrong_confident(self):
+        from src.scoring.benchmark import log_loss_single
+
+        # Confident and wrong -> high loss
+        loss = log_loss_single(0.99, 0)
+        assert loss > 4.0
+
+    def test_log_loss_uncertain(self):
+        from src.scoring.benchmark import log_loss_single
+
+        # 50/50 -> moderate loss regardless of outcome
+        loss = log_loss_single(0.5, 1)
+        assert 0.5 < loss < 1.0
+
+    def test_log_loss_clipping(self):
+        from src.scoring.benchmark import log_loss_single
+
+        # Should not blow up at extreme values
+        loss_zero = log_loss_single(0.0, 1)
+        assert math.isfinite(loss_zero)
+        loss_one = log_loss_single(1.0, 0)
+        assert math.isfinite(loss_one)
+
+    def test_ece_perfect_calibration(self):
+        from src.scoring.benchmark import expected_calibration_error
+
+        # Perfectly calibrated: 80% predictions resolve at 80%
+        predictions = [(0.8, 1)] * 8 + [(0.8, 0)] * 2
+        ece = expected_calibration_error(predictions)
+        assert ece < 0.01  # Should be very close to 0
+
+    def test_ece_terrible_calibration(self):
+        from src.scoring.benchmark import expected_calibration_error
+
+        # Terribly calibrated: predict 90% but all resolve NO
+        predictions = [(0.9, 0)] * 10
+        ece = expected_calibration_error(predictions)
+        assert ece > 0.5
+
+    def test_ece_empty(self):
+        from src.scoring.benchmark import expected_calibration_error
+
+        ece = expected_calibration_error([])
+        assert ece == 0.0
+
+    def test_benchmark_orm_model_exists(self):
+        from src.storage.orm_models import BenchmarkRunRow
+
+        assert hasattr(BenchmarkRunRow, "avg_brier_score")
+        assert hasattr(BenchmarkRunRow, "calibration_error")
+        assert hasattr(BenchmarkRunRow, "edge_over_market")
+        assert hasattr(BenchmarkRunRow, "category_breakdown")
+        assert hasattr(BenchmarkRunRow, "report")
