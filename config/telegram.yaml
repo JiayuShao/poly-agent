@@ -1,0 +1,20 @@
+# Telegram bot configuration
+
+channel:
+  # Daily digest posting time (UTC)
+  daily_digest_hour: 8
+  daily_digest_minute: 0
+  # Weekly report day (0=Monday)
+  weekly_report_day: 0
+  weekly_report_hour: 8
+  weekly_report_minute: 0
+
+notifications:
+  # Maximum messages per user per hour
+  rate_limit_per_hour: 20
+  # Alert cooldown (seconds) — prevents repeated alerts for same market
+  alert_cooldown: 3600
+
+messages:
+  max_message_length: 4096
+  parse_mode: HTML

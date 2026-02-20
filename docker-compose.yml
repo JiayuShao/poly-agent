@@ -1,0 +1,40 @@
+version: "3.8"
+
+services:
+  bot:
+    build: .
+    env_file: .env
+    volumes:
+      - bot-data:/app/data
+    depends_on:
+      - postgres
+      - chromadb
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://polyagent:polyagent@postgres:5432/polyagent
+      - CHROMA_PERSIST_DIR=/app/data/chromadb
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: polyagent
+      POSTGRES_PASSWORD: polyagent
+      POSTGRES_DB: polyagent
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    restart: unless-stopped
+
+  chromadb:
+    image: chromadb/chroma:latest
+    volumes:
+      - chroma-data:/chroma/chroma
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+volumes:
+  bot-data:
+  pg-data:
+  chroma-data:

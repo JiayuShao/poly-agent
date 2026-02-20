@@ -1,0 +1,31 @@
+# Market categories to watch and filter settings
+
+watched_categories:
+  - crypto
+  - politics
+  - sports
+  - science
+  - finance
+  - entertainment
+
+filters:
+  min_volume_usd: 1000
+  min_liquidity_usd: 500
+  exclude_resolved: true
+  exclude_closed: true
+
+thresholds:
+  # Price movement threshold for alerts (percentage points)
+  default_alert_threshold: 10
+  # Minimum edge to flag as interesting
+  min_edge_pct: 5
+  # Confidence level spread thresholds
+  high_confidence_spread: 10
+  medium_confidence_spread: 25
+
+prediction:
+  num_forecasters: 3
+  perspectives:
+    - base_rate
+    - news_driven
+    - market_signal
