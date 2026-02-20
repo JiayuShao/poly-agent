@@ -59,7 +59,7 @@ The full consensus pipeline runs in this order:
 - **Temporal Reasoning** — Time-to-resolution analysis classifies markets into regimes (IMMINENT → VERY_LONG) and injects time-aware context.
 - **Per-Forecaster Tracking** — Each perspective is scored independently; consensus weights shift toward historically better-performing forecasters via inverse-Brier weighting.
 - **Incremental Updates** — A single Sonnet "update check" decides MAINTAIN/ADJUST/RECALCULATE, reducing update costs by ~70%.
-- **WebSocket Live Monitoring** — Real-time price feeds detect >5% moves within 5-minute windows, triggering instant alerts and optional re-predictions.
+- **WebSocket Live Monitoring** — Real-time price feeds detect >5% moves within 5-minute windows, triggering instant alerts and optional re-predictions. Reconnection guard prevents duplicate connections.
 
 #### Advanced Intelligence (Research-Backed)
 - **Agentic Adaptive Search** (AIA Forecaster pattern) — Forecasters autonomously search for evidence via tool-use instead of relying on static pre-fetched RAG context. Each perspective searches for different evidence types.
@@ -70,6 +70,16 @@ The full consensus pipeline runs in this order:
 - **Answer-Free Difficulty Estimation** — Pre-forecast difficulty assessment reduces overconfidence on challenging markets by adjusting predictions toward 50% based on question complexity.
 - **Multi-Market Correlation Tracking** — Pearson correlation between related markets from historical price snapshots, injected as context for cross-market reasoning.
 - **Automated Benchmarking** — ForecastBench-style performance tracking: Brier score, log loss, Expected Calibration Error (ECE), market baseline comparison, per-category breakdown.
+
+#### Production Hardening
+- **Concurrency Safety** — `asyncio.Lock` guards on daily budget checks, cost tracking, calibration cache, and scheduler jobs to prevent race conditions under concurrent predictions.
+- **Input Validation** — Telegram command inputs truncated to 500 chars; per-user rate limiting (30s cooldown) on `/predict`; forecaster probability output clamped to 0.01–0.99; difficulty scores clamped to 1–10.
+- **Message Safety** — All Telegram messages truncated to 4096-char API limit with clean line-boundary breaks.
+- **Error Handling** — Replaced bare `except Exception: pass` patterns with specific exception types and warning-level logging throughout the consensus pipeline. Scheduler jobs track consecutive failures and alert admins after 3.
+- **Data Integrity** — Foreign key constraints with `CASCADE` on `AlertRow` and `WatchedMarketRow`; fixed `MemoryLinkRow` cascade configuration to prevent orphan explosion.
+- **Retry & Backoff** — CLOB client retries transient HTTP failures (connect errors, timeouts) with exponential backoff (3 attempts).
+- **Graceful Shutdown** — WebSocket monitor explicitly stopped during application shutdown to prevent connection leaks.
+- **Calibration Safety** — Blend ratio capped at 0.8 until 200+ scored predictions to prevent premature over-trust in calibration data.
 
 ## Setup
 
@@ -135,6 +145,7 @@ All settings are loaded from environment variables (see `.env.example`). Key opt
 | `WS_ENABLED` | `false` | Enable WebSocket live monitoring |
 | `WS_PRICE_CHANGE_THRESHOLD` | `0.05` | Min price change (5%) to trigger alert |
 | `WS_RAPID_REPREDICTION` | `false` | Re-predict on large price moves |
+| `RESOLVE_INTERVAL` | `3600` | Seconds between resolution checks |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
 ## Project Structure
@@ -195,7 +206,8 @@ poly_agent/
 │       └── handlers/            # One module per command group
 └── tests/
     ├── test_enhancements.py     # 31 tests for core intelligence features
-    └── test_improvements.py     # 93 tests for advanced improvements
+    ├── test_improvements.py     # 93 tests for advanced improvements
+    └── test_audit_fixes.py      # 27 tests for production hardening
 ```
 
 ## Database Tables
@@ -240,7 +252,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-124 tests covering: agentic search, advanced calibration, meta-evaluation, foreknowledge detection, hybrid retrieval, knowledge graph, market correlation, difficulty estimation, benchmarking, and all core intelligence features. 9 tests skip on Python 3.14 due to ChromaDB/pydantic v1 incompatibility.
+151 tests covering: agentic search, advanced calibration, meta-evaluation, foreknowledge detection, hybrid retrieval, knowledge graph, market correlation, difficulty estimation, benchmarking, all core intelligence features, and production hardening (concurrency locks, input validation, message truncation, data integrity). 9 tests skip on Python 3.14 due to ChromaDB/pydantic v1 incompatibility.
 
 ## Cost Estimates
 
