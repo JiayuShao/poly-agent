@@ -71,6 +71,12 @@ The full consensus pipeline runs in this order:
 - **Multi-Market Correlation Tracking** — Pearson correlation between related markets from historical price snapshots, injected as context for cross-market reasoning.
 - **Automated Benchmarking** — ForecastBench-style performance tracking: Brier score, log loss, Expected Calibration Error (ECE), market baseline comparison, per-category breakdown.
 
+#### Market Discovery
+- **Topic Browsing** — `/topics` command provides hierarchical drill-down through Polymarket's category/tag system (~100 tags, ~63 categories), fetched from `/tags` and `/categories` API endpoints with 1-hour in-memory TTL cache.
+- **Fuzzy Tag Matching** — `/market` command falls back to `difflib.get_close_matches` against cached tags when the hardcoded `TAG_MAP` doesn't match, enabling queries like `/market artificial intelligence` to find AI markets.
+- **Dynamic Categories** — `/categories` now loads categories dynamically from the API instead of a hardcoded list of 6.
+- **Event Browsing** — `/events [tag]` shows events grouped by topic with market counts, volumes, and drill-down to individual event detail views.
+
 #### Production Hardening
 - **Concurrency Safety** — `asyncio.Lock` guards on daily budget checks, cost tracking, calibration cache, and scheduler jobs to prevent race conditions under concurrent predictions.
 - **Input Validation** — Telegram command inputs truncated to 500 chars; per-user rate limiting (30s cooldown) on `/predict`; forecaster probability output clamped to 0.01–0.99; difficulty scores clamped to 1–10.
@@ -122,7 +128,9 @@ docker-compose up -d
 | `/research <topic>` | Full Opus orchestrator research pipeline |
 | `/deepdive <query>` | Extended multi-agent market analysis |
 | `/trending` | Top markets by 24h volume |
-| `/categories` | Browse markets by category |
+| `/topics` | Browse markets by topic (hierarchical categories + tags) |
+| `/events [tag]` | View events for a topic tag |
+| `/categories` | Browse markets by category (dynamic from API) |
 | `/watchlist` | View your watched markets |
 | `/alerts` | Configure price movement alerts |
 | `/myalerts` | List your active alerts |
@@ -145,6 +153,12 @@ All settings are loaded from environment variables (see `.env.example`). Key opt
 | `WS_ENABLED` | `false` | Enable WebSocket live monitoring |
 | `WS_PRICE_CHANGE_THRESHOLD` | `0.05` | Min price change (5%) to trigger alert |
 | `WS_RAPID_REPREDICTION` | `false` | Re-predict on large price moves |
+| `DIGEST_PREDICTION_COUNT` | `10` | Markets to predict for daily digest |
+| `DIGEST_EDGE_THRESHOLD` | `0.10` | Min \|edge\| (10%) for alpha signals |
+| `DIGEST_TIME_HOUR` | `8` | Digest post hour (UTC) |
+| `DIGEST_TIME_MINUTE` | `0` | Digest post minute (UTC) |
+| `DIGEST_PREDICTION_LEAD_MINUTES` | `60` | Start predictions N min before digest |
+| `PREDICTION_JOB_ENABLED` | `false` | Independent repeating prediction job |
 | `RESOLVE_INTERVAL` | `3600` | Seconds between resolution checks |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
@@ -176,6 +190,7 @@ poly_agent/
 │   │   └── knowledge_graph.py   # A-MEM: auto-link, multi-hop, cross-market
 │   ├── polymarket/
 │   │   ├── gamma_client.py      # REST API for market data
+│   │   ├── tag_cache.py         # In-memory tag/category cache with fuzzy matching
 │   │   ├── clob_client.py       # REST API for order books
 │   │   ├── websocket_client.py  # Real-time price/trade streaming
 │   │   ├── live_monitor.py      # WebSocket integration + alert detection
@@ -207,7 +222,9 @@ poly_agent/
 └── tests/
     ├── test_enhancements.py     # 31 tests for core intelligence features
     ├── test_improvements.py     # 93 tests for advanced improvements
-    └── test_audit_fixes.py      # 27 tests for production hardening
+    ├── test_audit_fixes.py      # 27 tests for production hardening
+    ├── test_topics.py           # 38 tests for market discovery (tags, fuzzy, events)
+    └── test_predict_digest.py   # 29 tests for predict-then-digest pipeline
 ```
 
 ## Database Tables
@@ -238,12 +255,35 @@ poly_agent/
 | Price snapshots | 1 min | Snapshot prices for top 50 markets |
 | Alert check | 30 sec | Evaluate active alerts against current prices |
 | News ingestion | 30 min | Ingest news from RSS feeds and APIs |
-| Predictions | 6 hours | Generate consensus predictions for top markets |
+| **Digest prediction prep** | **7:00 AM UTC** | **Generate fresh predictions for daily digest** |
+| **Daily digest** | **8:00 AM UTC** | **Alpha signals + predictions + real top movers + Brier** |
+| Predictions (optional) | 6 hours | Independent repeating predictions (off by default) |
 | Resolution check | 1 hour | Score predictions on resolved markets |
 | Health check | 5 min | Log system status and daily cost |
-| Daily digest | 8:00 AM UTC | Post market summary to channel |
 | Weekly report | Monday 8:00 AM UTC | AI-generated weekly analysis |
 | Vector DB prune | 3:00 AM UTC | Remove articles older than 7 days |
+
+### Predict-then-Digest Pipeline
+
+The daily digest uses a two-job architecture to deliver fresh, high-value content:
+
+```
+7:00 AM UTC                          8:00 AM UTC
+    |                                     |
+    v                                     v
+job_prepare_digest_predictions       job_daily_digest
+    |                                     |
+    +- get_trending(limit=10)             +- get fresh predictions (last 4h)
+    +- for each market:                   +- get_high_edge_predictions (alpha signals)
+    |   +- run_consensus_prediction()     +- get_top_movers (real 24h price changes)
+    +- store in PredictionRow             +- get_avg_brier (real Brier score)
+                                          +- format_daily_digest_v2() -> 2 messages
+                                          +- post to channel
+```
+
+**Message 1 — Alpha Signals**: Markets where the AI model significantly disagrees with market price (edge >= 10%). Shows direction (UNDERPRICED/OVERPRICED), edge magnitude, confidence, and top 3 key factors.
+
+**Message 2 — Predictions + Stats**: All predictions with edge and market price, top 24h price movers from actual price snapshots, and real average Brier score (30-day).
 
 ## Testing
 
@@ -252,7 +292,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-151 tests covering: agentic search, advanced calibration, meta-evaluation, foreknowledge detection, hybrid retrieval, knowledge graph, market correlation, difficulty estimation, benchmarking, all core intelligence features, and production hardening (concurrency locks, input validation, message truncation, data integrity). 9 tests skip on Python 3.14 due to ChromaDB/pydantic v1 incompatibility.
+366 tests covering: predict-then-digest pipeline (alpha signals, repo queries, formatter, scheduling), agentic search, advanced calibration, meta-evaluation, foreknowledge detection, hybrid retrieval, knowledge graph, market correlation, difficulty estimation, benchmarking, market discovery (tag cache, fuzzy matching, topic browsing, event formatting), all core intelligence features, and production hardening (concurrency locks, input validation, message truncation, data integrity). 9 tests skip on Python 3.14 due to ChromaDB/pydantic v1 incompatibility.
 
 ## Cost Estimates
 

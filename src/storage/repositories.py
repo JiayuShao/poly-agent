@@ -80,8 +80,12 @@ class MarketRepo:
     async def search(self, query: str, limit: int = 20) -> list[MarketRow]:
         stmt = (
             select(MarketRow)
-            .where(MarketRow.question.ilike(f"%{query}%"))
-            .where(MarketRow.active.is_(True))
+            .where(
+                MarketRow.question.ilike(f"%{query}%"),
+                MarketRow.active.is_(True),
+                MarketRow.resolved.is_(False),
+                MarketRow.volume_24h > 0,
+            )
             .order_by(MarketRow.volume_24h.desc())
             .limit(limit)
         )
@@ -89,9 +93,17 @@ class MarketRepo:
         return list(result.scalars().all())
 
     async def get_trending(self, limit: int = 10) -> list[MarketRow]:
+        now = datetime.utcnow()
         stmt = (
             select(MarketRow)
-            .where(MarketRow.active.is_(True))
+            .where(
+                MarketRow.active.is_(True),
+                MarketRow.resolved.is_(False),
+                MarketRow.yes_price > 0.03,
+                MarketRow.yes_price < 0.97,
+                # Exclude markets whose end_date has passed
+                (MarketRow.end_date.is_(None)) | (MarketRow.end_date > now),
+            )
             .order_by(MarketRow.volume_24h.desc())
             .limit(limit)
         )
@@ -124,6 +136,46 @@ class MarketRepo:
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    async def get_top_movers(self, limit: int = 5, hours: int = 24) -> list[tuple[MarketRow, float]]:
+        """Markets with largest absolute 24h price changes, using price snapshots."""
+        from sqlalchemy import and_
+
+        cutoff = datetime.utcnow() - timedelta(hours=hours)
+
+        # Subquery: earliest snapshot per market in window
+        old_sub = (
+            select(
+                PriceSnapshotRow.market_id,
+                func.min(PriceSnapshotRow.timestamp).label("min_ts"),
+            )
+            .where(PriceSnapshotRow.timestamp >= cutoff)
+            .group_by(PriceSnapshotRow.market_id)
+            .subquery()
+        )
+        old_price_sub = (
+            select(
+                PriceSnapshotRow.market_id,
+                PriceSnapshotRow.yes_price.label("old_price"),
+            )
+            .join(old_sub, and_(
+                PriceSnapshotRow.market_id == old_sub.c.market_id,
+                PriceSnapshotRow.timestamp == old_sub.c.min_ts,
+            ))
+            .subquery()
+        )
+        stmt = (
+            select(
+                MarketRow,
+                (MarketRow.yes_price - old_price_sub.c.old_price).label("change"),
+            )
+            .join(old_price_sub, MarketRow.condition_id == old_price_sub.c.market_id)
+            .where(MarketRow.active.is_(True), MarketRow.resolved.is_(False))
+            .order_by(func.abs(MarketRow.yes_price - old_price_sub.c.old_price).desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return [(row[0], row[1]) for row in result.all()]
 
     async def get_resolved_unscored(self) -> list[MarketRow]:
         """Get markets that resolved but have unscored predictions."""
@@ -192,6 +244,38 @@ class PredictionRepo:
         stmt = stmt.order_by(PredictionScoreRow.resolved_at.desc())
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    async def get_high_edge_predictions(
+        self,
+        min_edge: float = 0.10,
+        min_confidence: str = "MEDIUM",
+        hours: int = 4,
+        limit: int = 5,
+    ) -> list[PredictionRow]:
+        """Find recent predictions where AI strongly disagrees with market."""
+        cutoff = datetime.utcnow() - timedelta(hours=hours)
+        confidence_levels = ["HIGH", "MEDIUM"] if min_confidence == "MEDIUM" else ["HIGH"]
+        stmt = (
+            select(PredictionRow)
+            .where(
+                PredictionRow.timestamp >= cutoff,
+                func.abs(PredictionRow.edge) >= min_edge,
+                PredictionRow.confidence.in_(confidence_levels),
+            )
+            .order_by(func.abs(PredictionRow.edge).desc())
+            .limit(limit)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_avg_brier(self, days: int | None = None) -> float | None:
+        """Real average Brier score from scored predictions."""
+        stmt = select(func.avg(PredictionScoreRow.brier_score))
+        if days:
+            cutoff = datetime.utcnow() - timedelta(days=days)
+            stmt = stmt.where(PredictionScoreRow.resolved_at >= cutoff)
+        result = await self.session.execute(stmt)
+        return result.scalar()
 
     async def get_scored_predictions(
         self, days: int | None = None, category: str | None = None

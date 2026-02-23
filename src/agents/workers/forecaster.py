@@ -249,6 +249,15 @@ class Forecaster:
         )
 
         parsed = self._parse_response(result)
+
+        # If agentic search failed to produce valid JSON, fall back to static
+        if parsed.get("confidence_note") == "Failed to parse structured response":
+            logger.warning(
+                "agentic_fallback_to_static",
+                perspective=self.perspective,
+            )
+            return await self._forecast_static(question, **kwargs)
+
         # Track total cost including tool-use iterations
         if "total_cost_usd" in result:
             parsed["cost_usd"] = result["total_cost_usd"]
@@ -348,6 +357,7 @@ class Forecaster:
                 "reasoning": result["content"],
                 "key_factors": [],
                 "confidence_note": "Failed to parse structured response",
+                "parse_failed": True,
                 "perspective": self.perspective,
                 "model": result["model"],
                 "cost_usd": result.get("total_cost_usd", result["cost_usd"]),

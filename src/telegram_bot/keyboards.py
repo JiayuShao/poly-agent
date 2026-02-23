@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+from src.polymarket.tag_cache import CategoryInfo, TagInfo
+
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     """Main menu shown after /start."""
@@ -83,25 +85,87 @@ def market_list_keyboard(
     return InlineKeyboardMarkup(buttons)
 
 
-def category_keyboard() -> InlineKeyboardMarkup:
-    """Category selection keyboard."""
-    categories = [
-        ("🏛️ Politics", "politics"),
-        ("💰 Crypto", "crypto"),
-        ("⚽ Sports", "sports"),
-        ("🔬 Science", "science"),
-        ("💹 Finance", "finance"),
-        ("🎬 Entertainment", "entertainment"),
-    ]
+def category_keyboard(
+    dynamic_categories: list[CategoryInfo] | None = None,
+) -> InlineKeyboardMarkup:
+    """Category selection keyboard.
+
+    Uses dynamic categories from TagCache if provided, otherwise falls back
+    to a hardcoded default set.
+    """
+    if dynamic_categories:
+        items = [(c.label, c.slug) for c in dynamic_categories]
+    else:
+        items = [
+            ("Politics", "politics"),
+            ("Crypto", "crypto"),
+            ("Sports", "sports"),
+            ("Science", "science"),
+            ("Finance", "finance"),
+            ("Entertainment", "entertainment"),
+        ]
+
     buttons = []
     row = []
-    for label, cat_id in categories:
-        row.append(InlineKeyboardButton(label, callback_data=f"category:{cat_id}"))
+    for label, slug in items:
+        row.append(InlineKeyboardButton(label, callback_data=f"category:{slug}"))
         if len(row) == 2:
             buttons.append(row)
             row = []
     if row:
         buttons.append(row)
+    return InlineKeyboardMarkup(buttons)
+
+
+def topics_keyboard(categories: list[CategoryInfo]) -> InlineKeyboardMarkup:
+    """Top-level category grid for /topics. Callback: t_cat:<slug>."""
+    buttons = []
+    row = []
+    for cat in categories:
+        row.append(
+            InlineKeyboardButton(cat.label, callback_data=f"t_cat:{cat.slug}")
+        )
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    return InlineKeyboardMarkup(buttons)
+
+
+def subtopics_keyboard(
+    tags: list[TagInfo], parent_label: str = ""
+) -> InlineKeyboardMarkup:
+    """Tag buttons within a category + Back button. Callback: t_tag:<slug>."""
+    buttons = []
+    row = []
+    for tag in tags:
+        row.append(
+            InlineKeyboardButton(tag.label, callback_data=f"t_tag:{tag.slug}")
+        )
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton("< Back to Topics", callback_data="t_back")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def event_list_keyboard(
+    events: list[tuple[str, str]],
+) -> InlineKeyboardMarkup:
+    """Event selection buttons. Callback: t_evt:<event_id>.
+
+    Args:
+        events: list of (event_id, short_label) tuples
+    """
+    buttons = []
+    for event_id, label in events:
+        buttons.append(
+            [InlineKeyboardButton(label, callback_data=f"t_evt:{event_id}")]
+        )
+    buttons.append([InlineKeyboardButton("< Back to Topics", callback_data="t_back")])
     return InlineKeyboardMarkup(buttons)
 
 

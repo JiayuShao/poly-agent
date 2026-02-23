@@ -83,10 +83,74 @@ class GammaClient:
             raise
         return None
 
-    async def search_markets(self, query: str, limit: int = 20) -> list[Market]:
+    async def search_markets(
+        self, query: str, limit: int = 20, *, active_only: bool = True
+    ) -> list[Market]:
         """Search markets by text query."""
-        data = await self._get("/markets", params={"_q": query, "limit": limit})
+        params: dict = {"_q": query, "limit": limit}
+        if active_only:
+            params["active"] = "true"
+            params["closed"] = "false"
+        data = await self._get("/markets", params=params)
         return [_parse_market(item) for item in (data if isinstance(data, list) else [])]
+
+    async def search_markets_by_tag(
+        self, tag_slug: str, limit: int = 20
+    ) -> list[Market]:
+        """Search markets via event tag_slug (most reliable Gamma API search).
+
+        The _q text search on /markets is unreliable. Use tag_slug on /events
+        instead, which returns properly tagged results with nested markets.
+        """
+        data = await self._get(
+            "/events",
+            params={
+                "tag_slug": tag_slug,
+                "active": "true",
+                "closed": "false",
+                "order": "volume24hr",
+                "ascending": "false",
+                "limit": 100,
+            },
+        )
+        # Extract markets from events, sorted by volume
+        markets = []
+        for event in data if isinstance(data, list) else []:
+            for m in event.get("markets", []) or []:
+                if m.get("active") and not m.get("closed"):
+                    markets.append(_parse_market(m))
+        markets.sort(key=lambda m: m.volume_24h, reverse=True)
+        return markets[:limit]
+
+    # --- Tags & Categories ---
+
+    async def get_tags(self) -> list[dict]:
+        """Fetch all tags from Gamma API."""
+        data = await self._get("/tags")
+        return data if isinstance(data, list) else []
+
+    async def get_categories(self) -> list[dict]:
+        """Fetch all categories from Gamma API."""
+        data = await self._get("/categories")
+        return data if isinstance(data, list) else []
+
+    async def get_events_by_tag(
+        self, tag_slug: str, *, limit: int = 10, active: bool = True
+    ) -> list[Event]:
+        """Fetch events filtered by tag_slug, returns Event objects with nested markets."""
+        params: dict = {
+            "tag_slug": tag_slug,
+            "active": str(active).lower(),
+            "closed": "false",
+            "order": "volume24hr",
+            "ascending": "false",
+            "limit": limit,
+        }
+        data = await self._get("/events", params=params)
+        events = []
+        for item in data if isinstance(data, list) else []:
+            events.append(_parse_event(item))
+        return events
 
     # --- Events ---
 

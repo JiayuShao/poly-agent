@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     resolve_interval: int = 3600  # 1 hour
     health_check_interval: int = 300  # 5 min
 
+    # Daily digest settings
+    digest_prediction_count: int = 10
+    digest_edge_threshold: float = 0.10
+    digest_time_hour: int = 8
+    digest_time_minute: int = 0
+    digest_prediction_lead_minutes: int = 60
+    prediction_job_enabled: bool = False
+
     # Logging
     log_level: str = "INFO"
 

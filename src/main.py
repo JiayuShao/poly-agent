@@ -71,6 +71,11 @@ async def run_bot() -> None:
         return
 
     await app.start()
+
+    # Set the Telegram command menu (only standalone commands)
+    if app.post_init:
+        await app.post_init(app)
+
     await app.updater.start_polling()
 
     logger.info("bot_running", channel=settings.telegram_channel_id)

@@ -104,10 +104,85 @@ async def market_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     query = " ".join(context.args)[:MAX_QUERY_LENGTH]
+    query_lower = query.lower()
 
-    async with async_session() as session:
-        repo = MarketRepo(session)
-        markets = await repo.search(query, limit=5)
+    # Map common short queries to Polymarket tag slugs
+    TAG_MAP = {
+        "ai": "ai",
+        "artificial intelligence": "ai",
+        "crypto": "crypto",
+        "bitcoin": "bitcoin",
+        "btc": "bitcoin",
+        "ethereum": "ethereum",
+        "eth": "ethereum",
+        "politics": "politics",
+        "trump": "trump",
+        "election": "elections",
+        "sports": "sports",
+        "nba": "nba",
+        "nfl": "nfl",
+        "soccer": "soccer",
+        "finance": "finance",
+        "fed": "fed",
+        "tech": "tech",
+        "china": "china",
+        "ukraine": "ukraine",
+        "russia": "russia",
+        "openai": "openai",
+        "chatgpt": "chatgpt",
+    }
+
+    from config.settings import settings
+    from src.polymarket.gamma_client import GammaClient
+    from src.polymarket.tag_cache import tag_cache
+
+    markets = []
+    tag_slug = TAG_MAP.get(query_lower)
+
+    # Fuzzy fallback: if not in TAG_MAP, try fuzzy match against cached tags
+    if not tag_slug:
+        try:
+            await tag_cache.ensure_loaded()
+            tag_slug = tag_cache.fuzzy_match_tag(query_lower)
+        except Exception:
+            pass
+
+    try:
+        gamma = GammaClient(settings.gamma_api_url)
+        try:
+            if tag_slug:
+                # Use tag-based search (reliable)
+                api_markets = await gamma.search_markets_by_tag(tag_slug, limit=20)
+            else:
+                api_markets = []
+
+            # Filter to meaningful markets
+            api_markets = [
+                m for m in api_markets
+                if m.volume_24h > 0
+                and 0.01 < m.yes_price < 0.99
+            ][:5]
+
+            if api_markets:
+                async with async_session() as session:
+                    repo = MarketRepo(session)
+                    for m in api_markets:
+                        await repo.upsert(m)
+                    await session.commit()
+                    for m in api_markets:
+                        row = await repo.get(m.condition_id)
+                        if row:
+                            markets.append(row)
+        finally:
+            await gamma.close()
+    except Exception:
+        pass
+
+    # Fall back to local DB search
+    if not markets:
+        async with async_session() as session:
+            repo = MarketRepo(session)
+            markets = await repo.search(query, limit=5)
 
     if not markets:
         await update.message.reply_text(

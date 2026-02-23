@@ -58,9 +58,11 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         from src.polymarket.clob_client import ClobClient
 
         clob = ClobClient(settings.clob_api_url)
-        await clob._get("/tick-sizes")
-        api_status["clob"] = True
-        await clob.close()
+        try:
+            await clob._get("/markets", params={"limit": 1})
+            api_status["clob"] = True
+        finally:
+            await clob.close()
     except Exception:
         pass
 

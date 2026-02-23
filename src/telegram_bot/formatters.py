@@ -9,6 +9,7 @@ import html
 import json
 from datetime import datetime
 
+from src.polymarket.models import Event
 from src.storage.orm_models import MarketRow, PredictionRow
 
 # Telegram maximum message length
@@ -95,12 +96,16 @@ def format_market_list(markets: list[MarketRow], title: str = "Markets") -> str:
     if not markets:
         return f"<b>{html.escape(title)}</b>\n\nNo markets found."
 
+    now = datetime.utcnow()
     lines = [f"<b>📋 {html.escape(title)}</b>\n"]
     for i, m in enumerate(markets, 1):
         yes_str = _format_pct(m.yes_price)
         vol = _format_usd(m.volume_24h)
         q = html.escape(m.question[:80] + ("..." if len(m.question) > 80 else ""))
-        lines.append(f"{i}. {q}\n   💰 {yes_str} YES | Vol: {vol}")
+        expiry_tag = ""
+        if m.end_date and (m.end_date - now).total_seconds() < 86400:
+            expiry_tag = " ⏳ Closing soon"
+        lines.append(f"{i}. {q}\n   💰 {yes_str} YES | Vol: {vol}{expiry_tag}")
 
     return truncate_message("\n".join(lines))
 
@@ -173,6 +178,108 @@ def format_daily_digest(
     return truncate_message("\n".join(lines))
 
 
+def format_daily_digest_v2(
+    top_movers: list[tuple[MarketRow, float]],
+    predictions: list[tuple[PredictionRow, MarketRow]],
+    alpha_signals: list[tuple[PredictionRow, MarketRow]],
+    stats: dict,
+) -> list[str]:
+    """Format a v2 daily digest as multiple Telegram messages.
+
+    Returns a list of HTML strings, each within TELEGRAM_MAX_LENGTH.
+    Message 1: Alpha signals (high-edge predictions).
+    Message 2: Predictions + top movers + stats.
+    """
+    date = datetime.utcnow().strftime("%B %d, %Y")
+    messages: list[str] = []
+
+    # --- Message 1: Alpha Signals ---
+    msg1_lines = [f"<b>📰 Daily Polymarket Digest — {date}</b>\n"]
+
+    if alpha_signals:
+        msg1_lines.append("<b>🎯 Alpha Signals — AI vs Market</b>")
+        msg1_lines.append("<i>Markets where our model significantly disagrees with price:</i>\n")
+
+        for pred, mkt in alpha_signals:
+            edge_pct = int(pred.edge * 100)
+            edge_sign = "+" if edge_pct >= 0 else ""
+            direction = "UNDERPRICED" if pred.edge > 0 else "OVERPRICED"
+            dir_emoji = "📈" if pred.edge > 0 else "📉"
+            prob_str = _format_pct(pred.predicted_prob)
+            mkt_str = _format_pct(pred.market_price_at_prediction)
+            conf_emoji = {"HIGH": "🟢", "MEDIUM": "🟡", "LOW": "🔴"}.get(
+                pred.confidence, "⚪"
+            )
+
+            msg1_lines.append(f"  <b>{html.escape(mkt.question)}</b>")
+            msg1_lines.append(
+                f"    {dir_emoji} {direction} | Edge: <b>{edge_sign}{edge_pct}%</b>"
+            )
+            msg1_lines.append(
+                f"    Our estimate: {prob_str} vs Market: {mkt_str}"
+            )
+            msg1_lines.append(
+                f"    Confidence: {conf_emoji} {pred.confidence}"
+            )
+
+            factors = json.loads(pred.key_factors) if pred.key_factors else []
+            for f in factors[:3]:
+                msg1_lines.append(f"    → {html.escape(str(f))}")
+            msg1_lines.append("")
+    else:
+        msg1_lines.append(
+            "<i>No high-edge alpha signals today — AI and market are aligned.</i>"
+        )
+
+    messages.append(truncate_message("\n".join(msg1_lines)))
+
+    # --- Message 2: Predictions + Top Movers + Stats ---
+    msg2_lines: list[str] = []
+
+    if predictions:
+        msg2_lines.append("<b>📊 Today's Predictions</b>\n")
+        for pred, mkt in predictions:
+            prob_str = _format_pct(pred.predicted_prob)
+            mkt_str = _format_pct(pred.market_price_at_prediction)
+            edge_pct = int(pred.edge * 100)
+            edge_sign = "+" if edge_pct >= 0 else ""
+            conf_emoji = {"HIGH": "🟢", "MEDIUM": "🟡", "LOW": "🔴"}.get(
+                pred.confidence, "⚪"
+            )
+            q = html.escape(mkt.question[:80] + ("..." if len(mkt.question) > 80 else ""))
+            msg2_lines.append(
+                f"  • {q}\n"
+                f"    {prob_str} YES | Mkt: {mkt_str} | Edge: {edge_sign}{edge_pct}% | {conf_emoji} {pred.confidence}"
+            )
+        msg2_lines.append("")
+
+    if top_movers:
+        msg2_lines.append("<b>🔥 Top Movers (24h)</b>\n")
+        for market, change in top_movers[:5]:
+            yes_str = _format_pct(market.yes_price)
+            change_pct = int(change * 100)
+            sign = "+" if change_pct >= 0 else ""
+            emoji = "📈" if change_pct >= 0 else "📉"
+            q = html.escape(market.question[:70] + ("..." if len(market.question) > 70 else ""))
+            msg2_lines.append(f"  {emoji} {q}\n    {yes_str} YES ({sign}{change_pct}%)")
+        msg2_lines.append("")
+
+    if stats:
+        total = stats.get("total_markets", 0)
+        preds = stats.get("predictions_today", 0)
+        brier = stats.get("avg_brier")
+        brier_str = f"{brier:.4f}" if brier is not None else "N/A"
+        msg2_lines.append(
+            f"<i>Markets tracked: {total} | Predictions: {preds} | "
+            f"Avg Brier (30d): {brier_str}</i>"
+        )
+
+    if msg2_lines:
+        messages.append(truncate_message("\n".join(msg2_lines)))
+
+    return messages
+
+
 def format_accuracy_report(
     brier_7d: float | None,
     brier_30d: float | None,
@@ -223,6 +330,59 @@ def format_health(
     )
 
 
+def format_event_list(events: list[Event], title: str = "Events") -> str:
+    """Format a list of events for browsing."""
+    if not events:
+        return f"<b>{html.escape(title)}</b>\n\nNo events found."
+
+    lines = [f"<b>📋 {html.escape(title)}</b>\n"]
+    for i, evt in enumerate(events, 1):
+        t = html.escape(evt.title[:80] + ("..." if len(evt.title) > 80 else ""))
+        market_count = len(evt.markets)
+        vol = _format_usd(evt.volume)
+        lines.append(f"{i}. {t}\n   📊 {market_count} markets | Vol: {vol}")
+
+        # Show top market preview if available
+        if evt.markets:
+            top = evt.markets[0]
+            q = html.escape(top.question[:60] + ("..." if len(top.question) > 60 else ""))
+            price_str = _format_pct(top.yes_price)
+            lines.append(f"   └ {q} ({price_str})")
+
+    return truncate_message("\n".join(lines))
+
+
+def format_event_detail(event: Event) -> str:
+    """Format a single event with all its markets."""
+    lines = [
+        f"<b>📋 {html.escape(event.title)}</b>\n",
+        f"Volume: {_format_usd(event.volume)} | "
+        f"Liquidity: {_format_usd(event.liquidity)}\n",
+    ]
+
+    if event.description:
+        desc = html.escape(event.description[:200])
+        if len(event.description) > 200:
+            desc += "..."
+        lines.append(f"<i>{desc}</i>\n")
+
+    if event.markets:
+        lines.append("<b>Markets:</b>")
+        for i, m in enumerate(event.markets, 1):
+            q = html.escape(m.question[:70] + ("..." if len(m.question) > 70 else ""))
+            price_str = _format_pct(m.yes_price)
+            vol = _format_usd(m.volume_24h)
+            lines.append(f"{i}. {q}\n   💰 {price_str} YES | Vol: {vol}")
+    else:
+        lines.append("<i>No markets in this event.</i>")
+
+    url = f"https://polymarket.com/event/{event.slug}" if event.slug else ""
+    if url:
+        lines.append(f"\n🌐 <a href=\"{url}\">View on Polymarket</a>")
+
+    return truncate_message("\n".join(lines))
+
+
 def format_welcome() -> str:
     """Format the /start welcome message."""
     return (
@@ -234,6 +394,7 @@ def format_welcome() -> str:
         "🔍 /research — Deep research on any topic\n"
         "📈 /market — Quick market data lookup\n"
         "🔥 /trending — See what's hot right now\n"
+        "🗂️ /topics — Browse markets by topic\n"
         "🔔 /alerts — Set up price movement alerts\n"
         "🎯 /accuracy — See my prediction track record\n\n"
         "Use the buttons below to get started, or type any command!"
@@ -247,6 +408,8 @@ def format_help() -> str:
         "<b>Market Data</b>\n"
         "/market &lt;query&gt; — Quick data lookup\n"
         "/trending — Top markets by volume\n"
+        "/topics — Browse markets by topic\n"
+        "/events &lt;tag&gt; — Events for a topic\n"
         "/categories — Browse by category\n\n"
         "<b>AI Analysis</b>\n"
         "/predict &lt;market&gt; — Consensus prediction\n"
@@ -272,7 +435,7 @@ def _format_pct(price: float) -> str:
         return f"{pct:.0f}%"
     if pct >= 0.1:
         return f"{pct:.1f}%"
-    return "<0.1%"
+    return "&lt;0.1%"
 
 
 def _format_usd(amount: float) -> str:

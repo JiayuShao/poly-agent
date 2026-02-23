@@ -326,13 +326,27 @@ async def run_consensus_prediction(
     difficulty_result = results[-1] if not isinstance(results[-1], Exception) else None
     results = results[:-1]
 
-    # Filter out failures
+    # Filter out failures and parse-failed forecasters
     valid_results = []
+    failed_results = []
     for r in results:
         if isinstance(r, Exception):
             logger.warning("forecaster_failed", error=str(r))
         elif isinstance(r, dict) and "probability" in r:
-            valid_results.append(r)
+            if r.get("parse_failed"):
+                # JSON parse failed — don't include 0.5 default in consensus
+                logger.warning(
+                    "forecaster_excluded_parse_failure",
+                    perspective=r.get("perspective"),
+                )
+                failed_results.append(r)
+            else:
+                valid_results.append(r)
+
+    # If all forecasters failed to parse, use them anyway as last resort
+    if not valid_results and failed_results:
+        logger.warning("all_forecasters_parse_failed_using_fallback", market_id=market_id)
+        valid_results = failed_results
 
     if not valid_results:
         logger.error("all_forecasters_failed", market_id=market_id)

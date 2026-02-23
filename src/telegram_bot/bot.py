@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import structlog
+from telegram import BotCommand
 from telegram.ext import Application, CallbackQueryHandler
 
 from config.settings import settings
@@ -20,6 +21,7 @@ def create_bot() -> Application:
 
     _register_handlers(app)
     _register_jobs(app)
+    app.post_init = _set_bot_commands
 
     # Global error handler — logs all unhandled exceptions in handlers
     app.add_error_handler(_error_handler)
@@ -30,9 +32,9 @@ def create_bot() -> Application:
 
 def _register_handlers(app: Application) -> None:
     """Register all command and callback handlers."""
-    from src.telegram_bot.handlers import start, predictions, research, alerts, accuracy, browse, admin
+    from src.telegram_bot.handlers import start, predictions, research, alerts, accuracy, browse, admin, topics
 
-    handler_modules = [start, predictions, research, alerts, accuracy, browse, admin]
+    handler_modules = [start, predictions, research, alerts, accuracy, browse, admin, topics]
 
     for module in handler_modules:
         for handler in module.get_handlers():
@@ -52,6 +54,7 @@ def _register_jobs(app: Application) -> None:
         job_check_alerts,
         job_ingest_news,
         job_generate_predictions,
+        job_prepare_digest_predictions,
         job_daily_digest,
         job_weekly_report,
         job_resolve_predictions,
@@ -68,22 +71,74 @@ def _register_jobs(app: Application) -> None:
     jq.run_repeating(job_snapshot_prices, interval=settings.price_snapshot_interval, first=30)
     jq.run_repeating(job_check_alerts, interval=settings.alert_check_interval, first=60)
     jq.run_repeating(job_ingest_news, interval=settings.news_ingest_interval, first=120)
-    jq.run_repeating(
-        job_generate_predictions, interval=settings.prediction_interval, first=300
-    )
+
+    # Independent repeating prediction job (off by default; digest prep replaces it)
+    if settings.prediction_job_enabled:
+        jq.run_repeating(
+            job_generate_predictions, interval=settings.prediction_interval, first=300
+        )
+
     jq.run_repeating(job_resolve_predictions, interval=settings.resolve_interval, first=600)
     jq.run_repeating(job_health_check, interval=settings.health_check_interval, first=30)
 
-    # Daily digest at 8:00 AM UTC
     from datetime import time as dt_time
 
-    jq.run_daily(job_daily_digest, time=dt_time(hour=8, minute=0))
-    # Weekly report on Mondays at 8:00 AM UTC
-    jq.run_daily(job_weekly_report, time=dt_time(hour=8, minute=0), days=(0,))
+    # Digest prediction prep: runs N minutes before digest time
+    digest_hour = settings.digest_time_hour
+    digest_minute = settings.digest_time_minute
+    lead = settings.digest_prediction_lead_minutes
+    # Compute prep time by subtracting lead minutes
+    total_minutes = digest_hour * 60 + digest_minute - lead
+    if total_minutes < 0:
+        total_minutes += 24 * 60
+    prep_hour, prep_minute = divmod(total_minutes, 60)
+    jq.run_daily(
+        job_prepare_digest_predictions,
+        time=dt_time(hour=prep_hour, minute=prep_minute),
+    )
+
+    # Daily digest
+    jq.run_daily(
+        job_daily_digest,
+        time=dt_time(hour=digest_hour, minute=digest_minute),
+    )
+    # Weekly report on Mondays at digest time
+    jq.run_daily(
+        job_weekly_report,
+        time=dt_time(hour=digest_hour, minute=digest_minute),
+        days=(0,),
+    )
     # Prune vector DB at 3:00 AM UTC daily
     jq.run_daily(job_prune_vector_db, time=dt_time(hour=3, minute=0))
 
     logger.info("jobs_registered")
+
+
+async def _set_bot_commands(app: Application) -> None:
+    """Set the Telegram command menu.
+
+    Only lists commands that work WITHOUT arguments so mobile users
+    don't accidentally send bare commands. Commands needing args
+    (e.g. /market, /predict, /research, /events) are omitted from the
+    menu but still work when typed manually with arguments.
+    """
+    commands = [
+        BotCommand("start", "Welcome & main menu"),
+        BotCommand("trending", "Top markets by volume"),
+        BotCommand("topics", "Browse markets by topic"),
+        BotCommand("categories", "Browse by category"),
+        BotCommand("watchlist", "Your watched markets"),
+        BotCommand("myalerts", "Your active alerts"),
+        BotCommand("accuracy", "Prediction track record"),
+        BotCommand("health", "Bot status & diagnostics"),
+        BotCommand("settings", "Notification preferences"),
+        BotCommand("help", "Command reference"),
+    ]
+    try:
+        await app.bot.set_my_commands(commands)
+        logger.info("bot_commands_set", count=len(commands))
+    except Exception:
+        logger.warning("bot_commands_set_failed")
 
 
 async def _error_handler(update, context) -> None:

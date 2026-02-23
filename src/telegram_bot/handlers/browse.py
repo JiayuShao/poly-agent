@@ -43,16 +43,24 @@ async def trending_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def categories_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /categories — browse by category."""
+    """Handle /categories — browse by category (dynamic from API)."""
+    from src.polymarket.tag_cache import tag_cache
+
+    try:
+        await tag_cache.ensure_loaded()
+        categories = tag_cache.get_top_categories()
+    except Exception:
+        categories = None
+
     await update.message.reply_text(
         "<b>📂 Browse by Category</b>\n\nSelect a category:",
         parse_mode=ParseMode.HTML,
-        reply_markup=category_keyboard(),
+        reply_markup=category_keyboard(dynamic_categories=categories or None),
     )
 
 
 async def category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle category selection."""
+    """Handle category selection — fetches markets via tag_slug from API."""
     query = update.callback_query
     if not query or not query.data:
         return
@@ -60,13 +68,39 @@ async def category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     category = query.data.split(":")[1]
 
-    async with async_session() as session:
-        repo = MarketRepo(session)
-        markets = await repo.get_by_category(category, limit=10)
+    # Try API tag-based search first, fall back to local DB
+    markets = []
+    try:
+        from config.settings import settings
+        from src.polymarket.gamma_client import GammaClient
+
+        gamma = GammaClient(settings.gamma_api_url)
+        try:
+            api_markets = await gamma.search_markets_by_tag(category, limit=10)
+            if api_markets:
+                async with async_session() as session:
+                    repo = MarketRepo(session)
+                    for m in api_markets:
+                        await repo.upsert(m)
+                    await session.commit()
+                    for m in api_markets:
+                        row = await repo.get(m.condition_id)
+                        if row:
+                            markets.append(row)
+        finally:
+            await gamma.close()
+    except Exception:
+        logger.exception("category_api_fetch_failed", category=category)
+
+    # Fallback to local DB
+    if not markets:
+        async with async_session() as session:
+            repo = MarketRepo(session)
+            markets = await repo.get_by_category(category, limit=10)
 
     if not markets:
         await query.edit_message_text(
-            f"No markets found in category: <b>{category}</b>",
+            f"No markets found in category: <b>{html_module.escape(category)}</b>",
             parse_mode=ParseMode.HTML,
         )
         return

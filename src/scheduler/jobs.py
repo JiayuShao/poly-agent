@@ -186,7 +186,11 @@ async def job_ingest_news(context: ContextTypes.DEFAULT_TYPE) -> None:
     async with lock:
         try:
             from src.rag.ingestion import run_ingestion_pipeline
+        except ImportError:
+            logger.warning("job_ingest_news_skipped_chromadb_unavailable")
+            return
 
+        try:
             chunks = await run_ingestion_pipeline()
             logger.info("job_ingest_news", chunks=chunks)
             _track_job_success("ingest_news")
@@ -241,43 +245,113 @@ async def job_generate_predictions(context: ContextTypes.DEFAULT_TYPE) -> None:
             await _track_job_failure("generate_predictions", context)
 
 
+async def job_prepare_digest_predictions(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generate fresh predictions for top markets ahead of the daily digest."""
+    lock = _get_job_lock("prepare_digest_predictions")
+    if lock.locked():
+        logger.debug("job_prepare_digest_skipped_already_running")
+        return
+    async with lock:
+        try:
+            from src.agents.consensus import run_consensus_prediction
+            from src.agents.llm_client import llm
+            from src.storage.database import async_session
+            from src.storage.repositories import MarketRepo
+
+            within_budget, _ = await llm.check_budget()
+            if not within_budget:
+                logger.warning("digest_prediction_skipped_budget")
+                return
+
+            async with async_session() as session:
+                repo = MarketRepo(session)
+                markets = await repo.get_trending(limit=settings.digest_prediction_count)
+
+            generated = 0
+            for market in markets:
+                try:
+                    prediction = await run_consensus_prediction(market.condition_id)
+                    if prediction:
+                        generated += 1
+                        logger.info(
+                            "digest_prediction_generated",
+                            n=f"{generated}/{len(markets)}",
+                            market_id=market.condition_id,
+                            edge=f"{prediction.edge:+.2f}",
+                        )
+                except Exception:
+                    logger.warning(
+                        "digest_prediction_failed",
+                        market_id=market.condition_id,
+                    )
+
+                within_budget, _ = await llm.check_budget()
+                if not within_budget:
+                    logger.warning("digest_prediction_stopped_budget", generated=generated)
+                    break
+
+            logger.info("digest_predictions_complete", generated=generated, total=len(markets))
+            _track_job_success("prepare_digest_predictions")
+        except Exception:
+            logger.exception("job_prepare_digest_predictions_failed")
+            await _track_job_failure("prepare_digest_predictions", context)
+
+
 async def job_daily_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Generate and post daily digest to channel."""
+    """Generate and post daily digest to channel with alpha signals."""
     try:
         from src.storage.database import async_session
         from src.storage.repositories import MarketRepo, PredictionRepo
         from src.telegram_bot.channel import ChannelPoster
-        from src.telegram_bot.formatters import format_daily_digest
+        from src.telegram_bot.formatters import format_daily_digest_v2
 
         async with async_session() as session:
             mkt_repo = MarketRepo(session)
             pred_repo = PredictionRepo(session)
 
-            trending = await mkt_repo.get_trending(limit=10)
+            trending = await mkt_repo.get_trending(limit=settings.digest_prediction_count)
             active_count = await mkt_repo.count_active()
 
-            # Get recent predictions with high confidence
-            # Build top movers (simplified - would need price comparison in production)
-            top_movers = [(m, 0.0) for m in trending[:5]]
-
-            predictions = []
-            for m in trending[:5]:
+            # Fresh predictions for trending markets (last 4 hours)
+            predictions: list = []
+            for m in trending:
                 preds = await pred_repo.get_for_market(m.condition_id, limit=1)
                 if preds:
                     predictions.append((preds[0], m))
 
+            # Alpha signals: high-edge predictions
+            alpha_rows = await pred_repo.get_high_edge_predictions(
+                min_edge=settings.digest_edge_threshold, hours=4, limit=5,
+            )
+            alpha_signals: list = []
+            for pred in alpha_rows:
+                mkt = await mkt_repo.get(pred.market_id)
+                if mkt:
+                    alpha_signals.append((pred, mkt))
+
+            # Real top movers from price snapshots
+            try:
+                top_movers = await mkt_repo.get_top_movers(limit=5, hours=24)
+            except Exception:
+                logger.warning("top_movers_query_failed")
+                top_movers = []
+
+            # Real average Brier score
+            avg_brier = await pred_repo.get_avg_brier(days=30)
+
             stats = {
                 "total_markets": active_count,
                 "predictions_today": len(predictions),
-                "avg_brier": "N/A",
+                "avg_brier": avg_brier,
             }
 
-        text = format_daily_digest(top_movers, predictions, stats)
+        messages = format_daily_digest_v2(top_movers, predictions, alpha_signals, stats)
 
         poster = ChannelPoster(context.bot)
-        await poster.post_daily_digest(text)
+        for msg in messages:
+            await poster.post_message(msg)
 
-        logger.info("daily_digest_posted")
+        logger.info("daily_digest_posted", messages=len(messages))
     except Exception:
         logger.exception("job_daily_digest_failed")
 
